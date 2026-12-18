@@ -162,6 +162,8 @@ console.log('LOCAL_STORAGE_SETTINGS', lsSettings);
 
 // Server-wide layout/media defaults for this device (config.conference), loaded with /buttons
 let conferenceProfile = resolveConferenceProfile(null, isMobileDevice);
+let musicAudioProfile =
+    typeof resolveMusicAudioProfile === 'function' ? resolveMusicAudioProfile(null) : { enabled: true };
 
 // Check if embedded inside an iFrame
 const isEmbedded = window.self !== window.top;
@@ -532,6 +534,9 @@ const switchShortcuts = getId('switchShortcuts');
 
 // Audio options
 const micOptionsDiv = getId('micOptionsDiv');
+const musicModeBtn = getId('musicModeBtn');
+const switchMusicMode = getId('switchMusicMode');
+const labelMusicMode = getId('labelMusicMode');
 const switchNoiseSuppression = getId('switchNoiseSuppression');
 const labelNoiseSuppression = getId('labelNoiseSuppression');
 
@@ -1182,6 +1187,13 @@ function setButtonsToolTip() {
     copyRoomUrlBtn.setAttribute('aria-label', translatedCopyRoomUrlLabel);
     setTippy(copyRoomUrlBtn, copyRoomUrlLabel, 'left');
     setTippy(mySessionTime, 'Session time', 'right');
+    if (switchMusicMode) {
+        setTippy(
+            switchMusicMode,
+            'Raw low-latency audio (10 ms Opus, no echo/noise/gain filtering, low jitter buffer). Use wired headphones.',
+            'right'
+        );
+    }
     setTippy(
         switchNoiseSuppression,
         'If Active, the audio will be processed to reduce background noise, making the voice clearer',
@@ -1740,6 +1752,37 @@ function applyNoiseSuppressionDefault() {
     console.log('Noise suppression default', { enabled });
 }
 
+function isMusicModeActive() {
+    return !!lsSettings?.music_mode;
+}
+
+// Priority: URL param (?musicMode=0|1), then the user's own saved choice, then the server default.
+// An explicit ?noiseSuppression=1 without ?musicMode=... takes precedence over the default music mode.
+function applyMusicModeDefault() {
+    let enabled;
+    const queryValue = getQueryParam('musicMode');
+    if (queryValue) {
+        const value = queryValue.toLowerCase();
+        enabled = value === '1' || value === 'true';
+    } else {
+        const nsQuery = getQueryParam('noiseSuppression');
+        if (nsQuery && ['1', 'true'].includes(nsQuery.toLowerCase())) {
+            enabled = false;
+        } else if (!lsSettings.music_mode_user_set) {
+            enabled = musicAudioProfile?.enabled !== false;
+        } else {
+            enabled = !!lsSettings.music_mode;
+        }
+    }
+
+    lsSettings.music_mode = enabled;
+    // In Music Mode, bypass RNNoise & browser noise suppression so raw singing/music passes untouched
+    if (enabled) {
+        lsSettings.mic_noise_suppression = false;
+    }
+    console.log('Music mode default', { enabled, profile: musicAudioProfile });
+}
+
 /**
  * Get Peer JWT
  * @returns {mixed} boolean false or token string
@@ -2035,6 +2078,7 @@ async function handleConnect() {
 
     await getButtons();
     applyNoiseSuppressionDefault();
+    applyMusicModeDefault();
 
     // If reconnecting, force rejoin to properly sync with other peers
     if (localVideoMediaStream && localAudioMediaStream) {
@@ -2436,6 +2480,10 @@ async function getButtons() {
         }
         conferenceProfile = resolveConferenceProfile(response.data.conference, isMobileDevice);
         console.log('CONFERENCE PROFILE', conferenceProfile);
+        if (typeof resolveMusicAudioProfile === 'function') {
+            musicAudioProfile = resolveMusicAudioProfile(response.data.conference?.musicAudio);
+            console.log('MUSIC AUDIO PROFILE', musicAudioProfile);
+        }
     } catch (error) {
         console.error('AXIOS GET CONFIG ERROR', error.message);
     }
@@ -4064,7 +4112,7 @@ async function changeLocalMicrophone(deviceId) {
         logStreamSettingsInfo('Success attached local microphone stream', micStream);
         getMicrophoneVolumeIndicator(micStream);
 
-        if (isRNNoiseSupported && buttons.settings.customNoiseSuppression) {
+        if (!lsSettings?.music_mode && isRNNoiseSupported && buttons.settings.customNoiseSuppression) {
             await enableNoiseSuppression();
         } else {
             await refreshMyStreamToPeers(micStream, true);
@@ -4441,6 +4489,22 @@ function switchRNNoiseSuppression(processor, enabled) {
 async function applyNoiseSuppression(enabled) {
     if (!buttons.settings.customNoiseSuppression) return false;
 
+    if (enabled && lsSettings?.music_mode) {
+        lsSettings.music_mode = false;
+        lsSettings.music_mode_user_set = true;
+        lsSettings.mic_noise_suppression = true;
+        lS.setSettings(lsSettings);
+        if (typeof syncMusicModeUI === 'function') syncMusicModeUI();
+        if (useAudio && !isMicReleasedOnMute && typeof changeLocalMicrophone === 'function') {
+            await changeLocalMicrophone(audioInputSelect?.value);
+        }
+        if (typeof applyLowLatencyAudioToPeers === 'function') await applyLowLatencyAudioToPeers();
+        if (typeof renegotiatePeerConnections === 'function') await renegotiatePeerConnections();
+        syncNoiseSuppressionUI();
+        userLog('switch', 'Noise suppression enabled', undefined, undefined, true);
+        return lsSettings.mic_noise_suppression;
+    }
+
     if (noiseProcessor?.isProcessing && noiseProcessor.processedStream) {
         lsSettings.mic_noise_suppression = enabled;
         lS.setSettings(lsSettings);
@@ -4519,6 +4583,123 @@ function syncNoiseSuppressionUI() {
     if (switchNoiseSuppression) switchNoiseSuppression.checked = state;
     const menuToggle = getId('audioMenuNoiseSuppression');
     if (menuToggle) menuToggle.checked = state;
+}
+
+/**
+ * Reflect the current Music Mode state on every UI toggle.
+ */
+function syncMusicModeUI() {
+    const state = isMusicModeActive();
+    if (switchMusicMode) switchMusicMode.checked = state;
+    const menuToggle = getId('audioMenuMusicMode');
+    if (menuToggle) menuToggle.checked = state;
+}
+
+/**
+ * Apply sender bitrate/priority and receiver jitterBufferTarget on all active peers.
+ */
+async function applyLowLatencyAudioToPeers() {
+    if (!thereArePeerConnections()) return;
+    const musicActive = isMusicModeActive();
+    const targetMs = musicActive ? musicAudioProfile.jitterBufferTargetMs : null;
+
+    for (const peer_id in peerConnections) {
+        const pc = peerConnections[peer_id];
+        if (!pc) continue;
+
+        if (typeof pc.getReceivers === 'function' && typeof applyAudioReceiverLatency === 'function') {
+            pc.getReceivers().forEach((receiver) => {
+                if (receiver?.track?.kind === 'audio') {
+                    applyAudioReceiverLatency(receiver, targetMs);
+                }
+            });
+        }
+
+        if (typeof pc.getSenders === 'function' && typeof applyAudioSenderParameters === 'function') {
+            const audioSender = pc.getSenders().find((s) => s?.track?.kind === 'audio' && s !== pc._screenAudioSender);
+            if (audioSender) {
+                await applyAudioSenderParameters(audioSender, {
+                    enabled: musicActive,
+                    opusBitrate: musicAudioProfile.opusBitrate,
+                });
+            }
+        }
+    }
+}
+
+/**
+ * Prepare an outgoing SDP description for relaySDP, applying Music Mode Opus parameters when active.
+ * @param {RTCSessionDescriptionInit} description
+ * @returns {RTCSessionDescriptionInit}
+ */
+function getOutgoingSessionDescription(description) {
+    if (!description || !isMusicModeActive() || typeof applyMusicOpusSdp !== 'function') {
+        return description;
+    }
+    return {
+        type: description.type,
+        sdp: applyMusicOpusSdp(description.sdp, musicAudioProfile),
+    };
+}
+
+/**
+ * Trigger an SDP offer/answer renegotiation on all stable peer connections so updated
+ * Opus parameters (ptime, bitrate, CBR, DTX, FEC) take effect immediately.
+ */
+async function renegotiatePeerConnections() {
+    if (!thereArePeerConnections()) return;
+    for (const peer_id in peerConnections) {
+        const pc = peerConnections[peer_id];
+        if (!pc || pc.signalingState !== 'stable') continue;
+        try {
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            sendToServer('relaySDP', {
+                peer_id,
+                session_description: getOutgoingSessionDescription(offer),
+            });
+        } catch (err) {
+            console.warn('[LowLatencyAudio] Renegotiation failed for peer', peer_id, err);
+        }
+    }
+}
+
+/**
+ * Toggle Music Mode (Low Latency) live during a session.
+ * Re-captures the microphone with raw constraints (AEC/NS/AGC off, RNNoise bypassed),
+ * updates sender bitrate & receiver jitterBufferTarget, and renegotiates Opus SDP.
+ * @param {boolean} enabled
+ * @returns {Promise<boolean>}
+ */
+async function applyMusicMode(enabled) {
+    lsSettings.music_mode = !!enabled;
+    lsSettings.music_mode_user_set = true;
+
+    if (enabled) {
+        stopNoiseSuppressionPipeline();
+        lsSettings.mic_noise_suppression = false;
+    }
+    lS.setSettings(lsSettings);
+    syncMusicModeUI();
+    syncNoiseSuppressionUI();
+
+    if (useAudio && !isMicReleasedOnMute) {
+        await changeLocalMicrophone(audioInputSelect?.value);
+    }
+
+    await applyLowLatencyAudioToPeers();
+    await renegotiatePeerConnections();
+
+    userLog(
+        'switch',
+        enabled
+            ? 'Music Mode enabled — raw low-latency audio (use wired headphones)'
+            : 'Music Mode disabled — standard voice processing restored',
+        undefined,
+        undefined,
+        enabled
+    );
+    return lsSettings.music_mode;
 }
 
 /**
@@ -4965,6 +5146,13 @@ async function handleOnTrack(peer_id, peers) {
         };
 
         if (kind === 'audio') {
+            if (event.receiver && typeof applyAudioReceiverLatency === 'function') {
+                applyAudioReceiverLatency(
+                    event.receiver,
+                    isMusicModeActive() ? musicAudioProfile.jitterBufferTargetMs : null
+                );
+            }
+
             if (isRemoteScreenAudio(peer_id, peerInfo, inbound)) {
                 loadRemoteScreenAudio(inbound, peer_id, peer_name);
                 return;
@@ -5043,7 +5231,17 @@ async function handleAddTracks(peer_id) {
 
     if (audioTrack && audioStream) {
         console.log('[ADD AUDIO TRACK] to Peer Name [' + peer_name + ']');
-        await pc.addTrack(audioTrack, audioStream);
+        const decoupledAudioStream =
+            typeof getDecoupledAudioStream === 'function'
+                ? getDecoupledAudioStream(audioTrack, audioStream, localVideoMediaStream)
+                : audioStream;
+        const audioSender = await pc.addTrack(audioTrack, decoupledAudioStream);
+        if (isMusicModeActive() && typeof applyAudioSenderParameters === 'function') {
+            await applyAudioSenderParameters(audioSender, {
+                enabled: true,
+                opusBitrate: musicAudioProfile.opusBitrate,
+            });
+        }
     }
 
     if (screenAudioTrack) {
@@ -5170,7 +5368,7 @@ async function handleRtcOffer(peer_id) {
                     .then(() => {
                         sendToServer('relaySDP', {
                             peer_id: peer_id,
-                            session_description: local_description,
+                            session_description: getOutgoingSessionDescription(local_description),
                         });
                         console.log('Offer setLocalDescription done!');
                     })
@@ -5195,10 +5393,14 @@ function handleSessionDescription(config) {
     const { peer_id, session_description } = config;
 
     // https://developer.mozilla.org/en-US/docs/Web/API/RTCSessionDescription
-    // Opus DTX for what I send is set by the usedtx flag of the remote description
+    // Opus encoder params for what I send are controlled by the remote description's Opus fmtp & ptime
+    const remoteSdp =
+        isMusicModeActive() && typeof applyMusicOpusSdp === 'function'
+            ? applyMusicOpusSdp(session_description.sdp, musicAudioProfile)
+            : setOpusDtx(session_description.sdp, conferenceProfile.opusDtx);
     const remote_description = new RTCSessionDescription({
         type: session_description.type,
-        sdp: setOpusDtx(session_description.sdp, conferenceProfile.opusDtx),
+        sdp: remoteSdp,
     });
 
     const pc = peerConnections[peer_id];
@@ -5227,7 +5429,7 @@ function handleSessionDescription(config) {
                             .then(() => {
                                 sendToServer('relaySDP', {
                                     peer_id: peer_id,
-                                    session_description: local_description,
+                                    session_description: getOutgoingSessionDescription(local_description),
                                 });
                                 console.log('Answer setLocalDescription done!');
 
@@ -6331,8 +6533,9 @@ async function setupLocalAudioMedia() {
                 localAudioMediaStream = activeStream;
                 console.log('10. Access granted to audio device');
 
-                // Start the RNNoise pipeline up front (bypassed when the user has it off) so toggling is instant
-                if (isRNNoiseSupported && buttons.settings.customNoiseSuppression) {
+                // In Music Mode, bypass the RNNoise Web Audio worklet completely for minimum latency.
+                // Otherwise start the pipeline up front (bypassed when off) so toggling is instant.
+                if (!isMusicModeActive() && isRNNoiseSupported && buttons.settings.customNoiseSuppression) {
                     const ok = await enableNoiseSuppression();
                     if (!ok) {
                         console.warn('Noise suppression pipeline failed on startup, continuing with raw mic.');
@@ -13040,6 +13243,12 @@ function setupMySettings() {
     });
 
     // audio options
+    if (switchMusicMode) {
+        switchMusicMode.onchange = async (e) => {
+            await applyMusicMode(e.currentTarget.checked);
+            switchMusicMode.blur();
+        };
+    }
     switchNoiseSuppression.onchange = async (e) => {
         if (!buttons.settings.customNoiseSuppression) return;
         lsSettings.mic_noise_suppression_user_set = true;
@@ -13501,6 +13710,7 @@ function loadSettingsFromLocalStorage() {
     updateThemeCardsDisabled();
     themeCustom.input.value = themeCustom.color;
 
+    if (switchMusicMode) switchMusicMode.checked = isMusicModeActive();
     switchNoiseSuppression.checked = lsSettings.mic_noise_suppression;
 
     setSpeakerVolume(lsSettings.speaker_volume !== undefined ? lsSettings.speaker_volume : 100);
@@ -13699,6 +13909,19 @@ function getAudioConstraints(deviceId = null) {
         } else {
             audioConstraints.deviceId = { exact: deviceId };
         }
+    }
+
+    if (
+        typeof isMusicModeActive === 'function' &&
+        isMusicModeActive() &&
+        typeof buildMusicAudioConstraints === 'function'
+    ) {
+        return {
+            audio: buildMusicAudioConstraints(audioConstraints, {
+                musicMode: true,
+                stereo: !!musicAudioProfile?.opusStereo,
+            }),
+        };
     }
 
     return {
@@ -15206,13 +15429,24 @@ async function refreshMyStreamToPeers(stream, localAudioTrackChange = false, isC
         // Audio track management
         if (isCurrent && !isCurrent()) return;
         if (audioTrack) {
-            if (audioSender) {
-                await audioSender.replaceTrack(audioTrack);
+            let activeAudioSender = audioSender;
+            if (activeAudioSender) {
+                await activeAudioSender.replaceTrack(audioTrack);
                 console.log('REPLACE AUDIO TRACK TO', { peer_id, peer_name, audioTrack });
             } else {
-                pc.addTrack(audioTrack, audioStream || new MediaStream([audioTrack]));
+                const decoupledAudioStream =
+                    typeof getDecoupledAudioStream === 'function'
+                        ? getDecoupledAudioStream(audioTrack, audioStream, localVideoMediaStream)
+                        : audioStream || new MediaStream([audioTrack]);
+                activeAudioSender = pc.addTrack(audioTrack, decoupledAudioStream);
                 await handleRtcOffer(peer_id);
                 console.log('ADD AUDIO TRACK TO', { peer_id, peer_name, audioTrack });
+            }
+            if (typeof applyAudioSenderParameters === 'function') {
+                await applyAudioSenderParameters(activeAudioSender, {
+                    enabled: isMusicModeActive(),
+                    opusBitrate: musicAudioProfile.opusBitrate,
+                });
             }
         }
     }
@@ -26194,6 +26428,42 @@ function setupQuickDeviceSwitchDropdowns() {
         menuEl.appendChild(divider);
     }
 
+    function appendMusicModeToggle(menuEl) {
+        if (!menuEl) return;
+
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'app-dropdown-action device-menu-toggle-btn';
+
+        const icon = document.createElement('i');
+        icon.className = 'fas fa-music';
+
+        const labelSpan = document.createElement('span');
+        labelSpan.className = 'device-menu-label';
+        labelSpan.textContent = ` ${window.i18n?.t('Music Mode (Low Latency)', 'labels') || 'Music Mode (Low Latency)'}`;
+
+        const toggle = document.createElement('input');
+        toggle.id = 'audioMenuMusicMode';
+        toggle.className = 'toggle';
+        toggle.type = 'checkbox';
+        toggle.checked = isMusicModeActive();
+        // Clicks are handled on the row to keep the whole item tappable.
+        toggle.style.pointerEvents = 'none';
+
+        row.appendChild(icon);
+        row.appendChild(labelSpan);
+        row.appendChild(toggle);
+
+        row.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            row.disabled = true;
+            await applyMusicMode(!isMusicModeActive());
+            row.disabled = false;
+        });
+
+        menuEl.appendChild(row);
+    }
+
     function appendNoiseSuppressionToggle(menuEl) {
         if (!menuEl) return;
 
@@ -26506,12 +26776,11 @@ function setupQuickDeviceSwitchDropdowns() {
 
         const showNoiseSuppression = buttons.settings.customNoiseSuppression && isRNNoiseSupported;
         const showPushToTalk = !isMobileDevice;
-        if (showNoiseSuppression || showPushToTalk) {
-            appendMenuDivider(audioMenu);
-            appendMenuHeader(audioMenu, 'fa-solid fa-sliders', 'Microphone Controls');
-            if (showNoiseSuppression) appendNoiseSuppressionToggle(audioMenu);
-            if (showPushToTalk) appendPushToTalkToggle(audioMenu);
-        }
+        appendMenuDivider(audioMenu);
+        appendMenuHeader(audioMenu, 'fa-solid fa-sliders', 'Microphone Controls');
+        appendMusicModeToggle(audioMenu);
+        if (showNoiseSuppression) appendNoiseSuppressionToggle(audioMenu);
+        if (showPushToTalk) appendPushToTalkToggle(audioMenu);
 
         appendMenuDivider(audioMenu);
 

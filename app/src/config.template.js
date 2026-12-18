@@ -268,6 +268,21 @@ module.exports = {
             videoFps: parseInt(process.env.MOBILE_VIDEO_FPS) || 20,
             opusDtx: getEnvBoolean(process.env.MOBILE_OPUS_DTX),
         },
+        // Music / Low-Latency Audio Mode (ideal for voice & music lessons with wired headphones)
+        musicAudio: {
+            enabled: getEnvBoolean(process.env.MUSIC_MODE_ENABLED, true),
+            opusBitrate: parseInt(process.env.MUSIC_OPUS_BITRATE, 10) || 128000,
+            opusPtime: parseInt(process.env.MUSIC_OPUS_PTIME, 10) || 10,
+            opusCbr: getEnvBoolean(process.env.MUSIC_OPUS_CBR, true),
+            opusFec: getEnvBoolean(process.env.MUSIC_OPUS_FEC),
+            opusDtx: getEnvBoolean(process.env.MUSIC_OPUS_DTX),
+            opusStereo: getEnvBoolean(process.env.MUSIC_OPUS_STEREO),
+            jitterBufferTargetMs:
+                process.env.MUSIC_JITTER_BUFFER_TARGET_MS !== undefined &&
+                process.env.MUSIC_JITTER_BUFFER_TARGET_MS !== ''
+                    ? parseInt(process.env.MUSIC_JITTER_BUFFER_TARGET_MS, 10)
+                    : 10,
+        },
     },
 
     // ##########################################################
