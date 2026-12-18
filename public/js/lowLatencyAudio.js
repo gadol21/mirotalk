@@ -1,91 +1,21 @@
 'use strict';
 
-// Low-latency, studio-quality audio helpers for music & voice lessons.
-// Loaded before client.js in the browser and exported for Node/Mocha unit tests.
+// Always-on low-latency, studio-quality audio settings for music & voice lessons.
 
-const OPUS_SUPPORTED_PTIMES = [10, 20, 40, 60];
-
-const LOW_LATENCY_AUDIO_DEFAULTS = {
-    enabled: true,
-    opusBitrate: 128000,
-    opusPtime: 10,
-    opusCbr: true,
-    opusFec: false,
-    opusDtx: false,
-    opusStereo: false,
-    jitterBufferTargetMs: 10,
-};
-
-function clampNumber(value, min, max, fallback) {
-    const num = Number(value);
-    if (!Number.isFinite(num)) return fallback;
-    return Math.min(max, Math.max(min, num));
-}
+const MUSIC_OPUS_BITRATE = 128000;
+const MUSIC_OPUS_PTIME = 10;
+const MUSIC_JITTER_BUFFER_TARGET_MS = 10;
 
 /**
- * Resolve server-side music/low-latency audio configuration with safe defaults.
- * @param {object|null|undefined} serverConfig config.conference.musicAudio
- * @returns {object}
- */
-function resolveMusicAudioProfile(serverConfig) {
-    const cfg = serverConfig && typeof serverConfig === 'object' ? serverConfig : {};
-    const flag = (value, def) => (typeof value === 'boolean' ? value : def);
-    const ptime = parseInt(cfg.opusPtime, 10);
-
-    return {
-        enabled: flag(cfg.enabled, LOW_LATENCY_AUDIO_DEFAULTS.enabled),
-        opusBitrate: Math.round(clampNumber(cfg.opusBitrate, 32000, 510000, LOW_LATENCY_AUDIO_DEFAULTS.opusBitrate)),
-        opusPtime: OPUS_SUPPORTED_PTIMES.includes(ptime) ? ptime : LOW_LATENCY_AUDIO_DEFAULTS.opusPtime,
-        opusCbr: flag(cfg.opusCbr, LOW_LATENCY_AUDIO_DEFAULTS.opusCbr),
-        opusFec: flag(cfg.opusFec, LOW_LATENCY_AUDIO_DEFAULTS.opusFec),
-        opusDtx: flag(cfg.opusDtx, LOW_LATENCY_AUDIO_DEFAULTS.opusDtx),
-        opusStereo: flag(cfg.opusStereo, LOW_LATENCY_AUDIO_DEFAULTS.opusStereo),
-        jitterBufferTargetMs: Math.round(
-            clampNumber(cfg.jitterBufferTargetMs, 0, 200, LOW_LATENCY_AUDIO_DEFAULTS.jitterBufferTargetMs)
-        ),
-    };
-}
-
-/**
- * Build raw, unprocessed getUserMedia audio constraints for music/voice lessons.
- * Uses { ideal } for sampleRate/latency/channelCount so mobile Safari and Android
- * never reject capture with OverconstrainedError.
- * @param {object} baseConstraints existing getUserMedia audio constraints object
- * @param {object} [options]
- * @param {boolean} [options.musicMode=true]
- * @param {boolean} [options.stereo=false]
- * @returns {object}
- */
-function buildMusicAudioConstraints(baseConstraints = {}, options = {}) {
-    if (!options.musicMode) return baseConstraints;
-    const constraints = {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-        sampleRate: { ideal: 48000 },
-        latency: { ideal: 0 },
-        channelCount: { ideal: options.stereo ? 2 : 1 },
-    };
-    if (baseConstraints && baseConstraints.deviceId !== undefined) {
-        constraints.deviceId = baseConstraints.deviceId;
-    }
-    return constraints;
-}
-
-/**
- * Tune Opus SDP parameters inside the m=audio section for low-latency, high-fidelity audio:
- * - minptime / a=ptime / a=maxptime (10 ms frames — lowest libwebrtc supports)
- * - maxaveragebitrate (e.g. 128000 bps) + 48 kHz capture/playback
- * - usedtx=0 (preserve sustained/quiet notes)
- * - cbr=1 (constant bitrate)
- * - useinbandfec=0 (avoid extra FEC lookahead delay on clean links)
- * - optional stereo=1 / sprop-stereo=1
- *
+ * Tune Opus SDP parameters inside m=audio for low-latency music/voice lessons:
+ * - 10 ms Opus frames (a=ptime:10, a=maxptime:10, minptime=10)
+ * - 128 kbps constant bitrate at 48 kHz (maxaveragebitrate, cbr=1)
+ * - DTX off (usedtx=0) so quiet/sustained singing notes are never cut
+ * - In-band FEC off (useinbandfec=0) to avoid extra lookahead delay
  * @param {string} sdp
- * @param {object} [options]
  * @returns {string}
  */
-function applyMusicOpusSdp(sdp, options = {}) {
+function applyMusicOpusSdp(sdp) {
     if (typeof sdp !== 'string' || !sdp) return sdp;
 
     const lineEnding = sdp.includes('\r\n') ? '\r\n' : '\n';
@@ -115,7 +45,6 @@ function applyMusicOpusSdp(sdp, options = {}) {
     }
     if (!opusPt) return sdp;
 
-    const profile = resolveMusicAudioProfile(options);
     const managedKeys = new Set([
         'minptime',
         'maxaveragebitrate',
@@ -124,8 +53,6 @@ function applyMusicOpusSdp(sdp, options = {}) {
         'usedtx',
         'cbr',
         'useinbandfec',
-        'stereo',
-        'sprop-stereo',
     ]);
 
     const fmtpPrefix = `a=fmtp:${opusPt} `;
@@ -145,39 +72,32 @@ function applyMusicOpusSdp(sdp, options = {}) {
             : [];
 
     const musicParams = [
-        `minptime=${profile.opusPtime}`,
-        `maxaveragebitrate=${profile.opusBitrate}`,
+        `minptime=${MUSIC_OPUS_PTIME}`,
+        `maxaveragebitrate=${MUSIC_OPUS_BITRATE}`,
         'maxplaybackrate=48000',
         'sprop-maxcapturerate=48000',
-        `usedtx=${profile.opusDtx ? 1 : 0}`,
-        `useinbandfec=${profile.opusFec ? 1 : 0}`,
+        'usedtx=0',
+        'useinbandfec=0',
+        'cbr=1',
     ];
-    if (profile.opusCbr) musicParams.push('cbr=1');
-    if (profile.opusStereo) {
-        musicParams.push('stereo=1');
-        musicParams.push('sprop-stereo=1');
-    }
 
     const nextFmtpLine = fmtpPrefix + [...existingParams, ...musicParams].join(';');
     if (fmtpIdx !== -1) {
         audioLines[fmtpIdx] = nextFmtpLine;
     } else {
-        fmtpIdx = rtpmapIdx + 1;
-        audioLines.splice(fmtpIdx, 0, nextFmtpLine);
+        audioLines.splice(rtpmapIdx + 1, 0, nextFmtpLine);
     }
 
-    // Remove any existing a=ptime / a=maxptime lines in the audio section and set ours cleanly
     const filteredAudioLines = [];
     let insertPos = -1;
-    for (let i = 0; i < audioLines.length; i++) {
-        const line = audioLines[i];
+    for (const line of audioLines) {
         if (/^a=(max)?ptime:/i.test(line)) continue;
         filteredAudioLines.push(line);
         if (line === nextFmtpLine) {
             insertPos = filteredAudioLines.length;
         }
     }
-    const ptimeLines = [`a=ptime:${profile.opusPtime}`, `a=maxptime:${profile.opusPtime}`];
+    const ptimeLines = [`a=ptime:${MUSIC_OPUS_PTIME}`, `a=maxptime:${MUSIC_OPUS_PTIME}`];
     if (insertPos !== -1) {
         filteredAudioLines.splice(insertPos, 0, ...ptimeLines);
     } else {
@@ -188,94 +108,51 @@ function applyMusicOpusSdp(sdp, options = {}) {
 }
 
 /**
- * Configure receive-side jitter buffer target on an audio RTCRtpReceiver.
- * Pass null/undefined for targetMs to restore default browser adaptive buffering.
+ * Set a low receive-side jitter buffer target (10 ms) on Chromium browsers.
  * @param {RTCRtpReceiver} receiver
- * @param {number|null|undefined} targetMs
- * @returns {{ applied: boolean, api: string|null, value: number|null }}
  */
-function applyAudioReceiverLatency(receiver, targetMs) {
-    if (!receiver || typeof receiver !== 'object') {
-        return { applied: false, api: null, value: null };
-    }
-
-    const reset = targetMs === null || targetMs === undefined;
-    const clampedMs = reset
-        ? null
-        : Math.round(clampNumber(targetMs, 0, 200, LOW_LATENCY_AUDIO_DEFAULTS.jitterBufferTargetMs));
-
+function applyAudioReceiverLatency(receiver) {
+    if (!receiver || typeof receiver !== 'object') return;
     try {
         if ('jitterBufferTarget' in receiver) {
-            receiver.jitterBufferTarget = clampedMs;
-            return { applied: true, api: 'jitterBufferTarget', value: clampedMs };
-        }
-        if ('playoutDelayHint' in receiver) {
-            const seconds = clampedMs === null ? null : clampedMs / 1000;
-            receiver.playoutDelayHint = seconds;
-            return { applied: true, api: 'playoutDelayHint', value: seconds };
+            receiver.jitterBufferTarget = MUSIC_JITTER_BUFFER_TARGET_MS;
+        } else if ('playoutDelayHint' in receiver) {
+            receiver.playoutDelayHint = MUSIC_JITTER_BUFFER_TARGET_MS / 1000;
         }
     } catch (err) {
         console.warn('[LowLatencyAudio] Failed to set receiver jitter buffer target:', err);
     }
-
-    return { applied: false, api: null, value: null };
 }
 
 /**
- * Configure audio RTCRtpSender encoding parameters (maxBitrate + high priority)
- * so browsers ramp Opus bitrate up to the music target and request QoS priority.
+ * Configure audio RTCRtpSender for high-bitrate music and high QoS priority.
  * @param {RTCRtpSender} sender
- * @param {object} [options]
- * @param {boolean} [options.enabled=true]
- * @param {number} [options.opusBitrate=128000]
- * @returns {Promise<boolean>}
  */
-async function applyAudioSenderParameters(sender, options = {}) {
-    if (!sender || typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') {
-        return false;
-    }
-
-    const enabled = options.enabled !== false;
-    const opusBitrate = Math.round(
-        clampNumber(options.opusBitrate, 32000, 510000, LOW_LATENCY_AUDIO_DEFAULTS.opusBitrate)
-    );
-
+async function applyAudioSenderParameters(sender) {
+    if (!sender || typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') return;
     try {
         const params = sender.getParameters() || {};
         if (!Array.isArray(params.encodings) || params.encodings.length === 0) {
             params.encodings = [{}];
         }
-
-        if (enabled) {
-            params.encodings[0].maxBitrate = opusBitrate;
-            params.encodings[0].priority = 'high';
-            params.encodings[0].networkPriority = 'high';
-        } else {
-            delete params.encodings[0].maxBitrate;
-            delete params.encodings[0].priority;
-            delete params.encodings[0].networkPriority;
-        }
-
+        params.encodings[0].maxBitrate = MUSIC_OPUS_BITRATE;
+        params.encodings[0].priority = 'high';
+        params.encodings[0].networkPriority = 'high';
         try {
             await sender.setParameters(params);
-            return true;
         } catch (priorityErr) {
-            // Some browsers reject priority/networkPriority fields; retry with maxBitrate only
             delete params.encodings[0].priority;
             delete params.encodings[0].networkPriority;
             await sender.setParameters(params);
-            return true;
         }
     } catch (err) {
         console.warn('[LowLatencyAudio] Failed to apply audio sender parameters:', err);
-        return false;
     }
 }
 
 /**
- * Ensure the audio track is sent in its own dedicated MediaStream that never shares
- * a stream ID with the camera video stream, preventing WebRTC A/V lip-sync from
- * delaying audio to match video encode/decode latency.
+ * Ensure the audio track is sent on its own MediaStream (separate from video)
+ * so WebRTC A/V lip-sync never delays audio to wait for video frames.
  * @param {MediaStreamTrack} audioTrack
  * @param {MediaStream|null|undefined} audioStream
  * @param {MediaStream|null|undefined} videoStream
@@ -294,10 +171,9 @@ function getDecoupledAudioStream(audioTrack, audioStream, videoStream) {
 
 if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
-        LOW_LATENCY_AUDIO_DEFAULTS,
-        OPUS_SUPPORTED_PTIMES,
-        resolveMusicAudioProfile,
-        buildMusicAudioConstraints,
+        MUSIC_OPUS_BITRATE,
+        MUSIC_OPUS_PTIME,
+        MUSIC_JITTER_BUFFER_TARGET_MS,
         applyMusicOpusSdp,
         applyAudioReceiverLatency,
         applyAudioSenderParameters,

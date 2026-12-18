@@ -767,19 +767,13 @@ describe('RNNoise client lifecycle', () => {
         assert.equal(context.lsSettings.mic_noise_suppression, true);
     });
 
-    it('captures with browser noise suppression only when RNNoise is not selected', () => {
+    it('disables browser audio processing for low-latency music lessons', () => {
         Object.assign(context, { isMobileDevice: false, isMobileSafari: false });
         loadFunction('getAudioConstraints');
-        context.lsSettings.mic_noise_suppression = true;
-        assert.equal(context.getAudioConstraints('microphone').audio.noiseSuppression, false);
-        context.lsSettings.mic_noise_suppression = false;
-        assert.equal(context.getAudioConstraints('microphone').audio.noiseSuppression, true);
-        context.lsSettings.mic_noise_suppression = true;
-        context.isRNNoiseSupported = false;
-        assert.equal(context.getAudioConstraints('microphone').audio.noiseSuppression, true);
-        context.isRNNoiseSupported = true;
-        context.buttons.settings.customNoiseSuppression = false;
-        assert.equal(context.getAudioConstraints('microphone').audio.noiseSuppression, true);
+        const { audio } = context.getAudioConstraints('microphone');
+        assert.equal(audio.echoCancellation, false);
+        assert.equal(audio.noiseSuppression, false);
+        assert.equal(audio.autoGainControl, false);
     });
 
     async function startPipeline() {

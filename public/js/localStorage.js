@@ -23,8 +23,6 @@ class LocalStorage {
             pin_chat_by_default: false,
             mic_noise_suppression: true, // Noise suppression using RNNoise
             mic_noise_suppression_user_set: false, // user explicitly toggled it, so the server default no longer applies
-            music_mode: true, // Low-latency raw audio mode for voice & music lessons (use wired headphones)
-            music_mode_user_set: false, // user explicitly toggled music mode, so the server default no longer applies
             speaker_volume: 100, // master output volume 0-100
             video_fps: 1, // default 30fps
             screen_fps: 1, // default 30fps

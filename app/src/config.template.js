@@ -268,21 +268,6 @@ module.exports = {
             videoFps: parseInt(process.env.MOBILE_VIDEO_FPS) || 20,
             opusDtx: getEnvBoolean(process.env.MOBILE_OPUS_DTX),
         },
-        // Music / Low-Latency Audio Mode (ideal for voice & music lessons with wired headphones)
-        musicAudio: {
-            enabled: getEnvBoolean(process.env.MUSIC_MODE_ENABLED, true),
-            opusBitrate: parseInt(process.env.MUSIC_OPUS_BITRATE, 10) || 128000,
-            opusPtime: parseInt(process.env.MUSIC_OPUS_PTIME, 10) || 10,
-            opusCbr: getEnvBoolean(process.env.MUSIC_OPUS_CBR, true),
-            opusFec: getEnvBoolean(process.env.MUSIC_OPUS_FEC),
-            opusDtx: getEnvBoolean(process.env.MUSIC_OPUS_DTX),
-            opusStereo: getEnvBoolean(process.env.MUSIC_OPUS_STEREO),
-            jitterBufferTargetMs:
-                process.env.MUSIC_JITTER_BUFFER_TARGET_MS !== undefined &&
-                process.env.MUSIC_JITTER_BUFFER_TARGET_MS !== ''
-                    ? parseInt(process.env.MUSIC_JITTER_BUFFER_TARGET_MS, 10)
-                    : 10,
-        },
     },
 
     // ##########################################################
@@ -856,8 +841,8 @@ module.exports = {
             showLobbyBtn: getEnvBoolean(process.env.SHOW_LOBBY, true), // Presenters only
             showShortcutsBtn: getEnvBoolean(process.env.SHOW_KEYBOARD_SHORTCUTS, true),
             showRoomBackground: getEnvBoolean(process.env.SHOW_ROOM_BACKGROUND, true), // per-user image behind the video grid, stored only in the browser
-            customNoiseSuppression: getEnvBoolean(process.env.CUSTOM_NOISE_SUPPRESSION_ENABLED, true),
-            customNoiseSuppressionDefault: getEnvBoolean(process.env.CUSTOM_NOISE_SUPPRESSION_DEFAULT, true), // initial state, users can still toggle it
+            customNoiseSuppression: getEnvBoolean(process.env.CUSTOM_NOISE_SUPPRESSION_ENABLED),
+            customNoiseSuppressionDefault: getEnvBoolean(process.env.CUSTOM_NOISE_SUPPRESSION_DEFAULT), // off for music lessons
         },
         remote: {
             showAudioVolume: getEnvBoolean(process.env.SHOW_VOLUME_CONTROL, true),

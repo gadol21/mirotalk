@@ -68,8 +68,8 @@ let buttons = {
         showLobbyBtn: true,
         showShortcutsBtn: true,
         showRoomBackground: true,
-        customNoiseSuppression: true,
-        customNoiseSuppressionDefault: true,
+        customNoiseSuppression: false,
+        customNoiseSuppressionDefault: false,
     },
     remote: {
         showAudioVolume: true,
