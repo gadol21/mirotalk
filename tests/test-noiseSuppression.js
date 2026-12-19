@@ -1002,4 +1002,80 @@ describe('RNNoise client lifecycle', () => {
         assert.equal(context.switchNoiseSuppression.checked, false);
         sinon.assert.calledOnce(context.toastMessage);
     });
+
+    it('defaults echoCancellation to false and toggles browser-native echo cancellation independently', async () => {
+        let nativeEcho = false;
+        rawTrack.getSettings = () => ({ noiseSuppression: nativeSuppression, echoCancellation: nativeEcho });
+        rawTrack.applyConstraints = sinon.stub().callsFake(async (constraints) => {
+            if ('echoCancellation' in constraints) nativeEcho = constraints.echoCancellation;
+            if ('noiseSuppression' in constraints) nativeSuppression = constraints.noiseSuppression;
+        });
+        Object.assign(context, {
+            isMobileDevice: false,
+            isMobileSafari: false,
+            echoCancellationRequest: 0,
+            switchEchoCancellation: { checked: false },
+        });
+        loadFunction('hasLocalMicrophone');
+        loadFunction('getAudioConstraints');
+        loadFunction('setMicrophoneEchoCancellation');
+        loadFunction('recaptureMicrophoneEchoCancellation');
+        loadFunction('applyEchoCancellation');
+        loadFunction('syncEchoCancellationUI');
+        context.buttons.settings.customNoiseSuppression = false;
+        context.lsSettings.mic_noise_suppression = false;
+        context.lsSettings.mic_echo_cancellation = false;
+
+        assert.equal(context.getAudioConstraints('microphone').audio.echoCancellation, false);
+
+        assert.equal(await context.applyEchoCancellation(true), true);
+        assert.equal(nativeEcho, true);
+        assert.equal(nativeSuppression, false);
+        assert.equal(context.lsSettings.mic_echo_cancellation, true);
+        assert.equal(context.switchEchoCancellation.checked, true);
+        assert.equal(context.getAudioConstraints('microphone').audio.echoCancellation, true);
+        assert.equal(context.getAudioConstraints('microphone').audio.noiseSuppression, false);
+        assert.equal(context.getAudioConstraints('microphone').audio.autoGainControl, false);
+
+        assert.equal(await context.applyEchoCancellation(false), false);
+        assert.equal(nativeEcho, false);
+        assert.equal(context.lsSettings.mic_echo_cancellation, false);
+        assert.equal(context.switchEchoCancellation.checked, false);
+    });
+
+    it('refreshes peer audio tracks when Chromium re-captures the mic for echo cancellation', async () => {
+        rawTrack.getSettings = () => ({ echoCancellation: false, deviceId: 'microphone' });
+        rawTrack.applyConstraints = sinon.stub().resolves();
+        rawTrack.stop = sinon.spy(() => {
+            rawTrack.readyState = 'ended';
+        });
+        Object.assign(context, {
+            isMobileDevice: false,
+            isMobileSafari: false,
+            echoCancellationRequest: 0,
+            switchEchoCancellation: { checked: false },
+        });
+        loadFunction('hasLocalMicrophone');
+        loadFunction('setMicrophoneEchoCancellation');
+        loadFunction('recaptureMicrophoneEchoCancellation');
+        loadFunction('applyEchoCancellation');
+        loadFunction('syncEchoCancellationUI');
+        context.buttons.settings.customNoiseSuppression = false;
+        context.lsSettings.mic_echo_cancellation = false;
+        const newTrack = {
+            enabled: true,
+            readyState: 'live',
+            kind: 'audio',
+            getConstraints: () => ({}),
+            getSettings: () => ({ echoCancellation: true, deviceId: 'microphone' }),
+            applyConstraints: sinon.stub().resolves(),
+            stop: sinon.spy(),
+        };
+        context.navigator.mediaDevices.getUserMedia.resolves(stream(newTrack));
+
+        assert.equal(await context.applyEchoCancellation(true), true);
+        assert.equal(rawStream.getAudioTracks()[0], newTrack);
+        assert.equal(context.refreshMyStreamToPeers.callCount, 1);
+        sinon.assert.calledWith(context.refreshMyStreamToPeers, rawStream, true);
+    });
 });

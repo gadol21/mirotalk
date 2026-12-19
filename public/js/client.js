@@ -534,6 +534,8 @@ const switchShortcuts = getId('switchShortcuts');
 const micOptionsDiv = getId('micOptionsDiv');
 const switchNoiseSuppression = getId('switchNoiseSuppression');
 const labelNoiseSuppression = getId('labelNoiseSuppression');
+const echoCancellationBtn = getId('echoCancellationBtn');
+const switchEchoCancellation = getId('switchEchoCancellation');
 
 // Tab Media
 const shareMediaAudioVideoBtn = getId('shareMediaAudioVideoBtn');
@@ -828,6 +830,7 @@ let noiseProcessor = null; // RNNoise audio processing
 let noiseSuppressionRequest = 0;
 let noiseSuppressionConstraints = Promise.resolve();
 let noiseSuppressionSwitchRequest = 0;
+let echoCancellationRequest = 0;
 let microphoneRequest = 0;
 let isMicReleasedOnMute = false;
 let peerScreenMediaElements = {}; // keep track of our peer <video> tags, indexed by peer_id_screen
@@ -1187,6 +1190,13 @@ function setButtonsToolTip() {
         'If Active, the audio will be processed to reduce background noise, making the voice clearer',
         'right'
     );
+    if (switchEchoCancellation) {
+        setTippy(
+            switchEchoCancellation,
+            'If Active, reduces speaker echo in your microphone (recommended when not using headphones)',
+            'right'
+        );
+    }
     setTippy(
         switchPushToTalk,
         'If Active, When SpaceBar keydown the microphone will be activated, on keyup will be deactivated, like a walkie-talkie',
@@ -4551,6 +4561,131 @@ function syncNoiseSuppressionUI() {
     const state = !!lsSettings.mic_noise_suppression;
     if (switchNoiseSuppression) switchNoiseSuppression.checked = state;
     const menuToggle = getId('audioMenuNoiseSuppression');
+    if (menuToggle) menuToggle.checked = state;
+}
+
+/**
+ * Update browser-native echoCancellation on the raw microphone track.
+ * Chains onto noiseSuppressionConstraints so rapid toggles across both audio
+ * switches never race each other.
+ */
+function setMicrophoneEchoCancellation(enabled, isCurrent) {
+    const operation = noiseSuppressionConstraints
+        .catch(() => {})
+        .then(async () => {
+            if (!isCurrent()) return false;
+            const stream = getRawMicrophoneStream();
+            const track = stream?.getAudioTracks?.()[0];
+            if (!track || track.readyState === 'ended' || typeof track.applyConstraints !== 'function') return false;
+            if (track.getSettings?.().echoCancellation === enabled) return true;
+            const supported = track.getCapabilities?.().echoCancellation;
+            if (Array.isArray(supported) && !supported.includes(enabled)) {
+                console.warn('Browser echo cancellation cannot be changed on this device', { enabled, supported });
+                return false;
+            }
+            try {
+                await track.applyConstraints({ ...track.getConstraints?.(), echoCancellation: enabled });
+            } catch (err) {
+                console.warn('Browser echo cancellation could not be updated live:', err);
+            }
+            const applied = track.getSettings?.().echoCancellation;
+            if (applied === enabled) return true;
+            if (applied === undefined || !isCurrent()) return false;
+            // Chromium ignores audio processing changes via applyConstraints (crbug.com/390804131): re-capture the mic
+            return recaptureMicrophoneEchoCancellation(stream, track, enabled);
+        });
+    noiseSuppressionConstraints = operation;
+    return operation;
+}
+
+/**
+ * Re-capture the raw microphone with the wanted browser echoCancellation and
+ * swap the new track into the existing stream(s) and peer senders in place.
+ */
+async function recaptureMicrophoneEchoCancellation(stream, track, enabled) {
+    const request = microphoneRequest;
+    const deviceId = track.getSettings?.().deviceId;
+    const getMic = (id) => {
+        const { audio } = getAudioConstraints(id);
+        return navigator.mediaDevices.getUserMedia({ audio: { ...audio, echoCancellation: enabled } });
+    };
+    track.stop();
+    let newStream;
+    try {
+        newStream = await getMic(deviceId);
+    } catch (err) {
+        console.warn('Microphone re-capture failed, retrying without device id:', err);
+        try {
+            newStream = await getMic();
+        } catch (retryErr) {
+            console.warn('Browser echo cancellation could not be updated:', retryErr);
+            return false;
+        }
+    }
+    const newTrack = newStream?.getAudioTracks?.()[0];
+    if (!newTrack || request !== microphoneRequest || stream.getAudioTracks()[0] !== track) {
+        newStream?.getTracks?.().forEach((t) => t.stop());
+        return false;
+    }
+    newTrack.enabled = track.enabled;
+    for (const holder of new Set([stream, localAudioMediaStream])) {
+        if (holder?.getAudioTracks?.()[0] !== track) continue;
+        holder.removeTrack(track);
+        holder.addTrack(newTrack);
+    }
+    if (noiseProcessor?.isProcessing && noiseProcessor.originalStream === stream) {
+        noiseProcessor.replaceInput(stream);
+    } else if (!noiseProcessor && stream === localAudioMediaStream) {
+        await refreshMyStreamToPeers(localAudioMediaStream, true, () => request === microphoneRequest);
+    }
+    getMicrophoneVolumeIndicator(stream);
+    syncRecordingAudio();
+    logStreamSettingsInfo('Re-captured microphone to switch browser echo cancellation', stream);
+    const applied = newTrack.getSettings?.().echoCancellation;
+    if (applied !== undefined && applied !== enabled) {
+        console.warn('Browser echo cancellation did not change', { wanted: enabled, applied });
+    }
+    return applied === enabled;
+}
+
+/**
+ * Apply the echo cancellation state and keep all UI toggles in sync.
+ * Shared by the audio settings switch and the audio dropdown menu switch.
+ */
+async function applyEchoCancellation(enabled) {
+    const request = ++echoCancellationRequest;
+    const isCurrent = () => request === echoCancellationRequest;
+    lsSettings.mic_echo_cancellation = enabled;
+    lS.setSettings(lsSettings);
+    syncEchoCancellationUI();
+    if (hasLocalMicrophone()) {
+        const ok = await setMicrophoneEchoCancellation(enabled, isCurrent);
+        if (!isCurrent()) return !!lsSettings.mic_echo_cancellation;
+        if (!ok) {
+            lsSettings.mic_echo_cancellation = !enabled;
+            lS.setSettings(lsSettings);
+            syncEchoCancellationUI();
+            toastMessage('warning', 'Echo cancellation could not be updated on this device.');
+            return !!lsSettings.mic_echo_cancellation;
+        }
+    }
+    userLog(
+        'switch',
+        enabled ? 'Echo cancellation enabled' : 'Echo cancellation disabled',
+        undefined,
+        undefined,
+        enabled
+    );
+    return enabled;
+}
+
+/**
+ * Reflect the current echo cancellation state on every UI toggle.
+ */
+function syncEchoCancellationUI() {
+    const state = !!lsSettings.mic_echo_cancellation;
+    if (switchEchoCancellation) switchEchoCancellation.checked = state;
+    const menuToggle = getId('audioMenuEchoCancellation');
     if (menuToggle) menuToggle.checked = state;
 }
 
@@ -13107,6 +13242,12 @@ function setupMySettings() {
         await applyNoiseSuppression(e.currentTarget.checked);
         switchNoiseSuppression.blur();
     };
+    if (switchEchoCancellation) {
+        switchEchoCancellation.onchange = async (e) => {
+            await applyEchoCancellation(e.currentTarget.checked);
+            switchEchoCancellation.blur();
+        };
+    }
 
     // select audio output
     audioOutputSelect.addEventListener('change', async () => {
@@ -13562,6 +13703,7 @@ function loadSettingsFromLocalStorage() {
     themeCustom.input.value = themeCustom.color;
 
     switchNoiseSuppression.checked = lsSettings.mic_noise_suppression;
+    if (switchEchoCancellation) switchEchoCancellation.checked = !!lsSettings.mic_echo_cancellation;
 
     setSpeakerVolume(lsSettings.speaker_volume !== undefined ? lsSettings.speaker_volume : 100);
 
@@ -13740,8 +13882,9 @@ function getAudioConstraints(deviceId = null) {
         !buttons?.settings?.customNoiseSuppression &&
         typeof lsSettings !== 'undefined' &&
         !!lsSettings?.mic_noise_suppression;
+    const nativeEchoCancellation = typeof lsSettings !== 'undefined' && !!lsSettings?.mic_echo_cancellation;
     const audioConstraints = {
-        echoCancellation: false,
+        echoCancellation: nativeEchoCancellation,
         autoGainControl: false,
         noiseSuppression: nativeNoiseSuppression,
         sampleRate: { ideal: 48000 },
@@ -26302,6 +26445,41 @@ function setupQuickDeviceSwitchDropdowns() {
         menuEl.appendChild(row);
     }
 
+    function appendEchoCancellationToggle(menuEl) {
+        if (!menuEl) return;
+
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'app-dropdown-action device-menu-toggle-btn';
+
+        const icon = document.createElement('i');
+        icon.className = 'fas fa-wave-square';
+
+        const labelSpan = document.createElement('span');
+        labelSpan.className = 'device-menu-label';
+        labelSpan.textContent = ` ${window.i18n?.t('Echo Cancellation', 'labels') || 'Echo Cancellation'}`;
+
+        const toggle = document.createElement('input');
+        toggle.id = 'audioMenuEchoCancellation';
+        toggle.className = 'toggle';
+        toggle.type = 'checkbox';
+        toggle.checked = !!lsSettings.mic_echo_cancellation;
+        toggle.style.pointerEvents = 'none';
+
+        row.appendChild(icon);
+        row.appendChild(labelSpan);
+        row.appendChild(toggle);
+
+        row.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            row.disabled = true;
+            await applyEchoCancellation(!lsSettings.mic_echo_cancellation);
+            row.disabled = false;
+        });
+
+        menuEl.appendChild(row);
+    }
+
     function appendPushToTalkToggle(menuEl) {
         if (!menuEl) return;
 
@@ -26576,12 +26754,11 @@ function setupQuickDeviceSwitchDropdowns() {
 
         const showNoiseSuppression = !buttons.settings.customNoiseSuppression || isRNNoiseSupported;
         const showPushToTalk = !isMobileDevice;
-        if (showNoiseSuppression || showPushToTalk) {
-            appendMenuDivider(audioMenu);
-            appendMenuHeader(audioMenu, 'fa-solid fa-sliders', 'Microphone Controls');
-            if (showNoiseSuppression) appendNoiseSuppressionToggle(audioMenu);
-            if (showPushToTalk) appendPushToTalkToggle(audioMenu);
-        }
+        appendMenuDivider(audioMenu);
+        appendMenuHeader(audioMenu, 'fa-solid fa-sliders', 'Microphone Controls');
+        if (showNoiseSuppression) appendNoiseSuppressionToggle(audioMenu);
+        appendEchoCancellationToggle(audioMenu);
+        if (showPushToTalk) appendPushToTalkToggle(audioMenu);
 
         appendMenuDivider(audioMenu);
 
