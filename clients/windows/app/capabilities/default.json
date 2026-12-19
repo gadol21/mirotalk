@@ -1,0 +1,9 @@
+{
+  "$schema": "https://gen.tauri.app/schema/capability",
+  "identifier": "default",
+  "description": "Default capability for the main MiroTalk Music Windows client window",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

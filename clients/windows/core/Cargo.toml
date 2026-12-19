@@ -1,0 +1,28 @@
+[package]
+name = "mirotalk-win-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Low-latency native WebRTC, Opus 10 ms audio (WASAPI), OpenH264 video, and Socket.IO v4 signaling core for MiroTalk P2P"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bytes = "1"
+dirs = "6"
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+openh264 = "0.9"
+opus1 = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+webrtc = "0.17"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nokhwa = { version = "0.10", features = ["input-msmf"] }
+wasapi = "0.28"

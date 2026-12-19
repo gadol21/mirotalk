@@ -1,0 +1,2 @@
+[env]
+OPENH264_NO_ASM = "1"
