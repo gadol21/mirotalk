@@ -40,7 +40,10 @@ use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
-use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
+use webrtc::rtp_transceiver::RTCPFeedback;
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+};
 use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
@@ -199,9 +202,9 @@ impl MiroTalkController {
             .await
             .context("Failed to connect to MiroTalk signaling server")?;
 
-        // Build WebRTC MediaEngine with Opus 48 kHz + H.264 Baseline.
+        // Build WebRTC MediaEngine with Opus 48 kHz + H.264 Baseline only (no VP8/VP9).
         let mut media_engine = MediaEngine::default();
-        media_engine.register_default_codecs()?;
+        register_mirotalk_codecs(&mut media_engine)?;
         let mut registry = Registry::new();
         registry = register_default_interceptors(registry, &mut media_engine)?;
         let api = Arc::new(
@@ -217,8 +220,7 @@ impl MiroTalkController {
                 mime_type: MIME_TYPE_OPUS.to_owned(),
                 clock_rate: 48_000,
                 channels: 2,
-                sdp_fmtp_line: "minptime=10;useinbandfec=0;usedtx=0;cbr=1;maxaveragebitrate=128000"
-                    .to_owned(),
+                sdp_fmtp_line: String::new(),
                 rtcp_feedback: vec![],
             },
             "audio".to_owned(),
@@ -469,6 +471,9 @@ impl MiroTalkController {
                         .await
                         {
                             warn!("handle_add_peer error: {err}");
+                            let _ = ev_for_loop.send(AppEvent::Error {
+                                message: format!("Peer setup error: {err}"),
+                            });
                         }
                     }
                     SignalingEvent::SessionDescription(sd_ev) => {
@@ -480,6 +485,9 @@ impl MiroTalkController {
                         .await
                         {
                             warn!("handle_session_description error: {err}");
+                            let _ = ev_for_loop.send(AppEvent::Error {
+                                message: format!("WebRTC negotiation error: {err}"),
+                            });
                         }
                     }
                     SignalingEvent::IceCandidate(ic_ev) => {
@@ -599,9 +607,12 @@ impl MiroTalkController {
         };
         let payload = json!({
             "type": "chat",
-            "to_peer_id": "all",
+            "from": room.peer_name,
             "name": room.peer_name,
+            "to": "all",
+            "to_peer_id": "all",
             "msg": trimmed,
+            "privateMsg": false,
         })
         .to_string();
 
@@ -698,6 +709,7 @@ async fn handle_add_peer(
     let ev_state = event_tx.clone();
     let pid_state = peer_id.clone();
     pc.on_peer_connection_state_change(Box::new(move |state| {
+        info!("Peer {pid_state} connection state: {state:?}");
         let _ = ev_state.send(AppEvent::PeerConnectionState {
             peer_id: pid_state.clone(),
             state: format!("{state:?}").to_lowercase(),
@@ -714,9 +726,13 @@ async fn handle_add_peer(
         let peers_map = peers_dc.clone();
         let pid = pid_dc.clone();
         Box::pin(async move {
-            wire_chat_data_channel(dc.clone(), ev);
-            if let Some(state) = peers_map.write().await.get_mut(&pid) {
-                state.chat_dc = Some(dc);
+            if dc.label() == "mirotalk_chat_channel" {
+                wire_chat_data_channel(dc.clone(), ev);
+                if let Some(state) = peers_map.write().await.get_mut(&pid) {
+                    state.chat_dc = Some(dc);
+                }
+            } else {
+                debug!("Ignoring non-chat DataChannel '{}' from {pid}", dc.label());
             }
         })
     }));
@@ -738,13 +754,21 @@ async fn handle_add_peer(
             if mime.contains("opus") {
                 info!("Subscribed to remote Opus audio from {pid_cl}");
                 tokio::spawn(async move {
+                    let mut logged_first = false;
                     while !stop_cl.load(Ordering::Relaxed) {
                         match track.read_rtp().await {
                             Ok((pkt, _)) => {
-                                if !pkt.payload.is_empty()
-                                    && let Ok(mut jb) = jitter_cl.lock()
-                                {
-                                    jb.push(pkt.header.sequence_number, pkt.payload.to_vec());
+                                if !pkt.payload.is_empty() {
+                                    if !logged_first {
+                                        logged_first = true;
+                                        info!(
+                                            "Received first remote Opus audio packet from {pid_cl} ({} bytes)",
+                                            pkt.payload.len()
+                                        );
+                                    }
+                                    if let Ok(mut jb) = jitter_cl.lock() {
+                                        jb.push(pkt.header.sequence_number, pkt.payload.to_vec());
+                                    }
                                 }
                             }
                             Err(_) => break,
@@ -780,15 +804,24 @@ async fn handle_add_peer(
                         return;
                     };
                     let mut last_emit = Instant::now() - Duration::from_secs(1);
+                    let mut logged_first = false;
 
                     while !stop_cl.load(Ordering::Relaxed) {
                         match track.read_rtp().await {
                             Ok((pkt, _)) => {
-                                if let Some(au) =
-                                    depacketizer.push_packet(&pkt.payload, pkt.header.marker)
-                                    && let Ok(Some((w, h, rgb))) = decoder.decode_to_rgb(&au)
+                                if let Some(au) = depacketizer.push_packet(
+                                    &pkt.payload,
+                                    pkt.header.timestamp,
+                                    pkt.header.marker,
+                                ) && let Ok(Some((w, h, rgb))) = decoder.decode_to_rgb(&au)
                                     && last_emit.elapsed() >= Duration::from_millis(33)
                                 {
+                                    if !logged_first {
+                                        logged_first = true;
+                                        info!(
+                                            "Decoded first remote H.264 frame from {pid_cl} ({w}x{h})"
+                                        );
+                                    }
                                     last_emit = Instant::now();
                                     if let Ok(jpg) = rgb_to_jpeg(&rgb, w as u32, h as u32, 74) {
                                         let data_url = format!(
@@ -813,7 +846,7 @@ async fn handle_add_peer(
     }));
 
     let chat_dc = if ev.should_create_offer {
-        let dc = pc.create_data_channel("chat", None).await?;
+        let dc = pc.create_data_channel("mirotalk_chat_channel", None).await?;
         wire_chat_data_channel(dc.clone(), event_tx.clone());
         Some(dc)
     } else {
@@ -831,10 +864,10 @@ async fn handle_add_peer(
     );
 
     if ev.should_create_offer {
-        let mut offer = pc.create_offer(None).await?;
-        offer.sdp = apply_music_opus_sdp(&offer.sdp);
+        let offer = pc.create_offer(None).await?;
         pc.set_local_description(offer.clone()).await?;
-        signaling.relay_sdp(&peer_id, "offer", &offer.sdp)?;
+        let tuned_sdp = apply_music_opus_sdp(&offer.sdp);
+        signaling.relay_sdp(&peer_id, "offer", &tuned_sdp)?;
     }
 
     Ok(())
@@ -846,10 +879,12 @@ fn wire_chat_data_channel(dc: Arc<RTCDataChannel>, event_tx: mpsc::UnboundedSend
         Box::pin(async move {
             if let Ok(text) = std::str::from_utf8(&msg.data)
                 && let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
+                && val.get("type").and_then(|v| v.as_str()) == Some("chat")
                 && let Some(body) = val.get("msg").and_then(|v| v.as_str())
             {
                 let from = val
-                    .get("name")
+                    .get("from")
+                    .or_else(|| val.get("name"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("Participant")
                     .to_string();
@@ -875,31 +910,37 @@ async fn handle_session_description(
         other => return Err(anyhow!("unsupported SDP type: {other}")),
     };
 
-    let (pc, queued_ice) = {
-        let mut map = peers.write().await;
-        let state = map
-            .get_mut(&ev.peer_id)
-            .ok_or_else(|| anyhow!("missing peer {} for SDP", ev.peer_id))?;
-        let pc = state.pc.clone();
-        let queued = std::mem::take(&mut state.pending_ice);
-        (pc, queued)
+    let pc = {
+        let map = peers.read().await;
+        map.get(&ev.peer_id)
+            .ok_or_else(|| anyhow!("missing peer {} for SDP", ev.peer_id))?
+            .pc
+            .clone()
     };
 
     pc.set_remote_description(desc).await?;
 
-    if let Some(state) = peers.write().await.get_mut(&ev.peer_id) {
-        state.remote_description_set = true;
-    }
+    let queued_ice = {
+        let mut map = peers.write().await;
+        if let Some(state) = map.get_mut(&ev.peer_id) {
+            state.remote_description_set = true;
+            std::mem::take(&mut state.pending_ice)
+        } else {
+            Vec::new()
+        }
+    };
 
     for ice in queued_ice {
-        let _ = pc.add_ice_candidate(ice).await;
+        if let Err(err) = pc.add_ice_candidate(ice).await {
+            debug!("queued add_ice_candidate error for {}: {err}", ev.peer_id);
+        }
     }
 
     if ev.sdp_type == "offer" {
-        let mut answer = pc.create_answer(None).await?;
-        answer.sdp = apply_music_opus_sdp(&answer.sdp);
+        let answer = pc.create_answer(None).await?;
         pc.set_local_description(answer.clone()).await?;
-        signaling.relay_sdp(&ev.peer_id, "answer", &answer.sdp)?;
+        let tuned_sdp = apply_music_opus_sdp(&answer.sdp);
+        signaling.relay_sdp(&ev.peer_id, "answer", &tuned_sdp)?;
     }
 
     Ok(())
@@ -930,4 +971,177 @@ async fn handle_ice_candidate(
 
     pc_ready.add_ice_candidate(init).await?;
     Ok(())
+}
+
+/// Register only Opus 48 kHz and H.264 Baseline codecs so browsers/iOS Safari never negotiate VP8/VP9.
+pub(crate) fn register_mirotalk_codecs(media_engine: &mut MediaEngine) -> Result<()> {
+    media_engine.register_codec(
+        RTCRtpCodecParameters {
+            capability: RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_OPUS.to_owned(),
+                clock_rate: 48_000,
+                channels: 2,
+                sdp_fmtp_line:
+                    "minptime=10;useinbandfec=0;usedtx=0;cbr=1;maxaveragebitrate=128000".to_owned(),
+                rtcp_feedback: vec![],
+            },
+            payload_type: 111,
+            ..Default::default()
+        },
+        RTPCodecType::Audio,
+    )?;
+
+    let video_rtcp_feedback = vec![
+        RTCPFeedback {
+            typ: "goog-remb".to_owned(),
+            parameter: String::new(),
+        },
+        RTCPFeedback {
+            typ: "ccm".to_owned(),
+            parameter: "fir".to_owned(),
+        },
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: String::new(),
+        },
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: "pli".to_owned(),
+        },
+    ];
+
+    for (payload_type, sdp_fmtp_line) in [
+        (
+            102,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+        ),
+        (
+            125,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+        ),
+        (
+            108,
+            "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f",
+        ),
+        (
+            127,
+            "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f",
+        ),
+    ] {
+        media_engine.register_codec(
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: MIME_TYPE_H264.to_owned(),
+                    clock_rate: 90_000,
+                    channels: 0,
+                    sdp_fmtp_line: sdp_fmtp_line.to_owned(),
+                    rtcp_feedback: video_rtcp_feedback.clone(),
+                },
+                payload_type,
+                ..Default::default()
+            },
+            RTPCodecType::Video,
+        )?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn offer_answer_loopback_uses_opus_and_h264_only() {
+        let make_pc = || async {
+            let mut me = MediaEngine::default();
+            register_mirotalk_codecs(&mut me).unwrap();
+            let reg = register_default_interceptors(Registry::new(), &mut me).unwrap();
+            let api = APIBuilder::new()
+                .with_media_engine(me)
+                .with_interceptor_registry(reg)
+                .build();
+            api.new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap()
+        };
+
+        let pc1 = make_pc().await;
+        let pc2 = make_pc().await;
+
+        let make_tracks = || {
+            let audio = Arc::new(TrackLocalStaticSample::new(
+                RTCRtpCodecCapability {
+                    mime_type: MIME_TYPE_OPUS.to_owned(),
+                    clock_rate: 48_000,
+                    channels: 2,
+                    sdp_fmtp_line: String::new(),
+                    rtcp_feedback: vec![],
+                },
+                "audio".to_owned(),
+                "mirotalk-audio".to_owned(),
+            ));
+            let video = Arc::new(TrackLocalStaticSample::new(
+                RTCRtpCodecCapability {
+                    mime_type: MIME_TYPE_H264.to_owned(),
+                    clock_rate: 90_000,
+                    channels: 0,
+                    sdp_fmtp_line:
+                        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                            .to_owned(),
+                    rtcp_feedback: vec![],
+                },
+                "video".to_owned(),
+                "mirotalk-video".to_owned(),
+            ));
+            (audio, video)
+        };
+
+        let (a1, v1) = make_tracks();
+        pc1.add_track(a1 as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .unwrap();
+        pc1.add_track(v1 as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .unwrap();
+        pc1.create_data_channel("mirotalk_chat_channel", None)
+            .await
+            .unwrap();
+
+        let (a2, v2) = make_tracks();
+        pc2.add_track(a2 as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .unwrap();
+        pc2.add_track(v2 as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .unwrap();
+
+        let offer = pc1.create_offer(None).await.unwrap();
+        pc1.set_local_description(offer.clone()).await.unwrap();
+        let tuned_offer_sdp = apply_music_opus_sdp(&offer.sdp);
+        assert!(tuned_offer_sdp.contains("opus/48000"));
+        assert!(tuned_offer_sdp.contains("H264/90000"));
+        assert!(tuned_offer_sdp.contains("a=ptime:10"));
+        assert!(!tuned_offer_sdp.contains("VP8"));
+        assert!(!tuned_offer_sdp.contains("VP9"));
+
+        pc2.set_remote_description(RTCSessionDescription::offer(tuned_offer_sdp).unwrap())
+            .await
+            .unwrap();
+        let answer = pc2.create_answer(None).await.unwrap();
+        pc2.set_local_description(answer.clone()).await.unwrap();
+        let tuned_answer_sdp = apply_music_opus_sdp(&answer.sdp);
+        assert!(tuned_answer_sdp.contains("opus/48000"));
+        assert!(tuned_answer_sdp.contains("H264/90000"));
+        assert!(tuned_answer_sdp.contains("a=ptime:10"));
+        assert!(!tuned_answer_sdp.contains("VP8"));
+        assert!(!tuned_answer_sdp.contains("VP9"));
+
+        pc1.set_remote_description(RTCSessionDescription::answer(tuned_answer_sdp).unwrap())
+            .await
+            .unwrap();
+
+        let _ = pc1.close().await;
+        let _ = pc2.close().await;
+    }
 }

@@ -19,6 +19,8 @@ jobs:
   build-windows:
     name: Build & Test Windows Client (MSVC)
     runs-on: windows-latest
+    env:
+      OPENH264_NO_ASM: "1"
     defaults:
       run:
         working-directory: clients/windows

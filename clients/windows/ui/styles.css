@@ -41,6 +41,10 @@ body {
   user-select: none;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 :where(button, input, select, textarea):focus-visible {
   outline: 2px solid var(--ds-brand-500);
   outline-offset: 2px;

@@ -113,6 +113,7 @@ pub struct H264RtpDepacketizer {
     access_unit: Vec<u8>,
     fu_buffer: Vec<u8>,
     in_fu: bool,
+    last_timestamp: Option<u32>,
 }
 
 impl H264RtpDepacketizer {
@@ -120,8 +121,15 @@ impl H264RtpDepacketizer {
         Self::default()
     }
 
-    /// Feed an RTP payload and marker bit. Returns a complete Annex-B access unit when `marker == true`.
-    pub fn push_packet(&mut self, payload: &[u8], marker: bool) -> Option<Vec<u8>> {
+    /// Feed an RTP payload, RTP timestamp, and marker bit. Returns a complete Annex-B access unit when `marker == true`.
+    pub fn push_packet(&mut self, payload: &[u8], timestamp: u32, marker: bool) -> Option<Vec<u8>> {
+        if self.last_timestamp.is_some_and(|prev| prev != timestamp) {
+            self.access_unit.clear();
+            self.fu_buffer.clear();
+            self.in_fu = false;
+        }
+        self.last_timestamp = Some(timestamp);
+
         if payload.is_empty() {
             return None;
         }
@@ -221,15 +229,23 @@ mod platform {
     use tracing::{info, warn};
 
     pub fn list_cameras() -> Vec<CameraDeviceInfo> {
-        let Ok(list) = nokhwa::query(ApiBackend::MediaFoundation) else {
-            return Vec::new();
-        };
-        list.into_iter()
-            .map(|info| CameraDeviceInfo {
-                id: info.index().to_string(),
-                name: info.human_name(),
-            })
-            .collect()
+        // Run MediaFoundation enumeration on a fresh thread so COM STA init is not blocked
+        // by an earlier WASAPI initialize_mta() call on the caller's thread.
+        std::thread::spawn(|| match nokhwa::query(ApiBackend::MediaFoundation) {
+            Ok(list) => list
+                .into_iter()
+                .map(|info| CameraDeviceInfo {
+                    id: info.index().to_string(),
+                    name: info.human_name(),
+                })
+                .collect(),
+            Err(err) => {
+                warn!("MediaFoundation camera enumeration failed: {err}");
+                Vec::new()
+            }
+        })
+        .join()
+        .unwrap_or_default()
     }
 
     pub fn start_camera_capture(
@@ -391,12 +407,12 @@ mod tests {
         let mut dep = H264RtpDepacketizer::new();
 
         // Single NAL (SPS type 7) + marker false, then FU-A IDR (type 5) + marker true
-        assert!(dep.push_packet(&[0x67, 0x42, 0xE0], false).is_none());
+        assert!(dep.push_packet(&[0x67, 0x42, 0xE0], 90_000, false).is_none());
 
         // FU-A start (indicator 0x7C = NRI 3 + type 28; header 0x85 = Start + IDR type 5)
-        assert!(dep.push_packet(&[0x7C, 0x85, 0xAA, 0xBB], false).is_none());
+        assert!(dep.push_packet(&[0x7C, 0x85, 0xAA, 0xBB], 90_000, false).is_none());
         // FU-A end (header 0x45 = End + IDR type 5)
-        let au = dep.push_packet(&[0x7C, 0x45, 0xCC], true).unwrap();
+        let au = dep.push_packet(&[0x7C, 0x45, 0xCC], 90_000, true).unwrap();
 
         assert_eq!(
             au,
@@ -405,5 +421,11 @@ mod tests {
                 0, 0, 0, 1, 0x65, 0xAA, 0xBB, 0xCC, // reassembled FU-A IDR
             ]
         );
+
+        // Incomplete access unit followed by a new timestamp should discard stale data.
+        assert!(dep.push_packet(&[0x67, 0x42, 0xE0], 93_000, false).is_none());
+        assert!(dep.push_packet(&[0x7C, 0x85, 0x11, 0x22], 93_000, false).is_none());
+        let next = dep.push_packet(&[0x65, 0x99], 96_000, true).unwrap();
+        assert_eq!(next, vec![0, 0, 0, 1, 0x65, 0x99]);
     }
 }
