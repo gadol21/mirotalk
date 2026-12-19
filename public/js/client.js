@@ -2390,7 +2390,7 @@ function handleButtonsRule() {
         },
         {
             element: noiseSuppressionBtn,
-            display: buttons.settings.customNoiseSuppression && isRNNoiseSupported,
+            display: !buttons.settings.customNoiseSuppression || isRNNoiseSupported,
             mode: 'table-row',
         },
     ]);
@@ -2400,7 +2400,9 @@ function handleButtonsRule() {
         noiseSuppressionOffEveryoneBtn,
         noiseSuppressionOnEveryoneBtnDesktop,
         noiseSuppressionOffEveryoneBtnDesktop,
-    ].forEach((btn) => elemDisplay(btn.closest('li'), !!buttons.settings.customNoiseSuppression, 'list-item'));
+    ].forEach((btn) =>
+        elemDisplay(btn.closest('li'), !buttons.settings.customNoiseSuppression || isRNNoiseSupported, 'list-item')
+    );
 
     updateJoinLockButtons();
     updateLobbyButtons();
@@ -4320,8 +4322,13 @@ async function recaptureMicrophoneNoiseSuppression(stream, track, enabled) {
         holder.removeTrack(track);
         holder.addTrack(newTrack);
     }
-    // A running RNNoise worklet is still bound to the old track: feed it the new one
-    if (noiseProcessor?.isProcessing && noiseProcessor.originalStream === stream) noiseProcessor.replaceInput(stream);
+    // A running RNNoise worklet is still bound to the old track: feed it the new one.
+    // Otherwise push the re-captured track to peers so RTCRtpSenders do not stay bound to the stopped track.
+    if (noiseProcessor?.isProcessing && noiseProcessor.originalStream === stream) {
+        noiseProcessor.replaceInput(stream);
+    } else if (!noiseProcessor && stream === localAudioMediaStream) {
+        await refreshMyStreamToPeers(localAudioMediaStream, true, () => request === microphoneRequest);
+    }
     getMicrophoneVolumeIndicator(stream);
     syncRecordingAudio();
     logStreamSettingsInfo('Re-captured microphone to switch browser noise suppression', stream);
@@ -4439,7 +4446,33 @@ function switchRNNoiseSuppression(processor, enabled) {
  * Returns the final effective state.
  */
 async function applyNoiseSuppression(enabled) {
-    if (!buttons.settings.customNoiseSuppression) return false;
+    if (!buttons.settings.customNoiseSuppression) {
+        const request = ++noiseSuppressionRequest;
+        const isCurrent = () => request === noiseSuppressionRequest;
+        lsSettings.mic_noise_suppression = enabled;
+        lS.setSettings(lsSettings);
+        syncNoiseSuppressionUI();
+        if (hasLocalMicrophone()) {
+            const ok = await setMicrophoneNoiseSuppression(enabled, isCurrent);
+            if (!isCurrent()) return lsSettings.mic_noise_suppression;
+            if (!ok) {
+                lsSettings.mic_noise_suppression = !enabled;
+                lS.setSettings(lsSettings);
+                syncNoiseSuppressionUI();
+                toastMessage('warning', 'Noise suppression could not be updated on this device.');
+                return lsSettings.mic_noise_suppression;
+            }
+            logNoiseSuppressionState();
+        }
+        userLog(
+            'switch',
+            enabled ? 'Noise suppression enabled' : 'Noise suppression disabled',
+            undefined,
+            undefined,
+            enabled
+        );
+        return enabled;
+    }
 
     if (noiseProcessor?.isProcessing && noiseProcessor.processedStream) {
         lsSettings.mic_noise_suppression = enabled;
@@ -4489,7 +4522,7 @@ async function applyNoiseSuppression(enabled) {
  * @param {boolean} enabled
  */
 function setNoiseSuppressionForAllPeers(enabled) {
-    if (!buttons.settings.customNoiseSuppression) return;
+    if (buttons.settings.customNoiseSuppression && !isRNNoiseSupported) return;
     if (!thereArePeerConnections()) {
         return toastMessage('info', 'No participants detected');
     }
@@ -4502,7 +4535,7 @@ function setNoiseSuppressionForAllPeers(enabled) {
  * @param {boolean} enabled
  */
 async function handleNoiseSuppressionRequest(enabled) {
-    if (!buttons.settings.customNoiseSuppression || !isRNNoiseSupported) return;
+    if (buttons.settings.customNoiseSuppression && !isRNNoiseSupported) return;
     if (!!lsSettings.mic_noise_suppression === enabled) return;
     await applyNoiseSuppression(enabled);
     userLog(
@@ -6325,8 +6358,10 @@ async function setupLocalAudioMedia() {
 
     console.log('Requesting access to audio inputs');
 
-    // Check RNNoise support early, before audio streams are created.
-    await initRNNoiseSuppression();
+    // Check RNNoise support early only when custom RNNoise suppression is enabled.
+    if (buttons.settings.customNoiseSuppression) {
+        await initRNNoiseSuppression();
+    }
 
     const audioConstraints = useAudio ? getAudioConstraints() : { audio: false };
 
@@ -13067,7 +13102,6 @@ function setupMySettings() {
 
     // audio options
     switchNoiseSuppression.onchange = async (e) => {
-        if (!buttons.settings.customNoiseSuppression) return;
         lsSettings.mic_noise_suppression_user_set = true;
         lS.setSettings(lsSettings);
         await applyNoiseSuppression(e.currentTarget.checked);
@@ -13701,10 +13735,15 @@ function getVideoConstraints(videoQuality) {
 function getAudioConstraints(deviceId = null) {
     // Raw unprocessed 48 kHz low-latency audio for music & voice lessons (requires wired headphones).
     // Uses { ideal } for sampleRate/latency so mobile Safari and Android never reject capture.
+    const nativeNoiseSuppression =
+        typeof buttons !== 'undefined' &&
+        !buttons?.settings?.customNoiseSuppression &&
+        typeof lsSettings !== 'undefined' &&
+        !!lsSettings?.mic_noise_suppression;
     const audioConstraints = {
         echoCancellation: false,
         autoGainControl: false,
-        noiseSuppression: false,
+        noiseSuppression: nativeNoiseSuppression,
         sampleRate: { ideal: 48000 },
         latency: { ideal: 0 },
     };
@@ -26535,7 +26574,7 @@ function setupQuickDeviceSwitchDropdowns() {
         appendSelectOptions(audioMenu, audioInputSelect, 'No microphones found', rebuildAudioMenu, audioMeterEntries);
         if (audioMeterManager.active) audioMeterManager.start(audioMeterEntries);
 
-        const showNoiseSuppression = buttons.settings.customNoiseSuppression && isRNNoiseSupported;
+        const showNoiseSuppression = !buttons.settings.customNoiseSuppression || isRNNoiseSupported;
         const showPushToTalk = !isMobileDevice;
         if (showNoiseSuppression || showPushToTalk) {
             appendMenuDivider(audioMenu);

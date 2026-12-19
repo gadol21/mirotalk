@@ -948,4 +948,58 @@ describe('RNNoise client lifecycle', () => {
         sinon.assert.calledOnce(staleTrack.stop);
         assert.equal(rawStream.getAudioTracks()[0], rawTrack);
     });
+
+    it('defaults to raw mic and toggles browser-native noise suppression on opt-in without RNNoise', async () => {
+        Object.assign(context, { isMobileDevice: false, isMobileSafari: false });
+        loadFunction('hasLocalMicrophone');
+        loadFunction('getAudioConstraints');
+        context.buttons.settings.customNoiseSuppression = false;
+        context.buttons.settings.customNoiseSuppressionDefault = false;
+        context.lsSettings.mic_noise_suppression = false;
+        context.lsSettings.mic_noise_suppression_user_set = false;
+        context.switchNoiseSuppression.checked = false;
+
+        assert.equal(context.getAudioConstraints('microphone').audio.noiseSuppression, false);
+
+        assert.equal(await context.applyNoiseSuppression(true), true);
+        assert.equal(nativeSuppression, true);
+        assert.equal(context.noiseProcessor, null);
+        assert.equal(context.lsSettings.mic_noise_suppression, true);
+        assert.equal(context.switchNoiseSuppression.checked, true);
+        assert.equal(context.getAudioConstraints('microphone').audio.noiseSuppression, true);
+        assert.equal(context.getAudioConstraints('microphone').audio.echoCancellation, false);
+        assert.equal(context.getAudioConstraints('microphone').audio.autoGainControl, false);
+
+        assert.equal(await context.applyNoiseSuppression(false), false);
+        assert.equal(nativeSuppression, false);
+        assert.equal(context.lsSettings.mic_noise_suppression, false);
+        assert.equal(context.switchNoiseSuppression.checked, false);
+    });
+
+    it('refreshes peer audio tracks when Chromium re-captures the mic for browser-native noise suppression', async () => {
+        loadFunction('hasLocalMicrophone');
+        ignoreLiveConstraints();
+        context.buttons.settings.customNoiseSuppression = false;
+        context.lsSettings.mic_noise_suppression = false;
+        const newTrack = micTrack(true);
+        context.navigator.mediaDevices.getUserMedia.resolves(stream(newTrack));
+
+        assert.equal(await context.applyNoiseSuppression(true), true);
+        assert.equal(rawStream.getAudioTracks()[0], newTrack);
+        assert.equal(context.refreshMyStreamToPeers.callCount, 1);
+        sinon.assert.calledWith(context.refreshMyStreamToPeers, rawStream, true);
+    });
+
+    it('rolls back the toggle and warns if browser-native noise suppression cannot be updated', async () => {
+        loadFunction('hasLocalMicrophone');
+        rawTrack.applyConstraints.rejects(new Error('Unsupported'));
+        rawTrack.getSettings = () => ({});
+        context.buttons.settings.customNoiseSuppression = false;
+        context.lsSettings.mic_noise_suppression = false;
+
+        assert.equal(await context.applyNoiseSuppression(true), false);
+        assert.equal(context.lsSettings.mic_noise_suppression, false);
+        assert.equal(context.switchNoiseSuppression.checked, false);
+        sinon.assert.calledOnce(context.toastMessage);
+    });
 });
