@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use mirotalk_win_core::music::MusicSearchResult;
 use mirotalk_win_core::session::{AppEvent, MiroTalkController};
 use mirotalk_win_core::settings::ClientSettings;
 use mirotalk_win_core::{DeviceInventory, list_all_devices};
@@ -77,6 +78,51 @@ async fn send_chat(state: State<'_, AppState>, text: String) -> Result<(), Strin
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn music_search(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<MusicSearchResult>, String> {
+    state
+        .controller
+        .music_search(query)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn music_load(state: State<'_, AppState>, url: String) -> Result<(), String> {
+    state
+        .controller
+        .music_load(url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn music_set_playing(state: State<'_, AppState>, playing: bool) {
+    state.controller.music_set_playing(playing);
+}
+
+#[tauri::command]
+fn music_seek(state: State<'_, AppState>, position_secs: f64) {
+    state.controller.music_seek(position_secs);
+}
+
+#[tauri::command]
+async fn music_set_volume(state: State<'_, AppState>, volume: f32) -> Result<(), String> {
+    state
+        .controller
+        .music_set_volume(volume)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn music_stop(state: State<'_, AppState>) {
+    state.controller.music_stop();
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -118,6 +164,12 @@ fn main() {
             set_audio_enabled,
             set_video_enabled,
             send_chat,
+            music_search,
+            music_load,
+            music_set_playing,
+            music_seek,
+            music_set_volume,
+            music_stop,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MiroTalk Music Windows client");

@@ -25,6 +25,7 @@ const els = {
   audioModeBadge: document.getElementById('audioModeBadge'),
   jitterBadge: document.getElementById('jitterBadge'),
   micMeterFill: document.getElementById('micMeterFill'),
+  micDbBadge: document.getElementById('micDbBadge'),
   videoGrid: document.getElementById('videoGrid'),
   localVideoImg: document.getElementById('localVideoImg'),
   localAvatar: document.getElementById('localAvatar'),
@@ -35,9 +36,28 @@ const els = {
   btnMic: document.getElementById('btnMic'),
   btnCam: document.getElementById('btnCam'),
   btnCopyLink: document.getElementById('btnCopyLink'),
+  btnMusic: document.getElementById('btnMusic'),
   btnChat: document.getElementById('btnChat'),
   btnSettings: document.getElementById('btnSettings'),
   btnLeave: document.getElementById('btnLeave'),
+  musicBar: document.getElementById('musicBar'),
+  musicLoadForm: document.getElementById('musicLoadForm'),
+  musicUrlInput: document.getElementById('musicUrlInput'),
+  btnMusicLoad: document.getElementById('btnMusicLoad'),
+  btnMusicCloseBar: document.getElementById('btnMusicCloseBar'),
+  musicStatus: document.getElementById('musicStatus'),
+  musicPlayerRow: document.getElementById('musicPlayerRow'),
+  btnMusicPlayPause: document.getElementById('btnMusicPlayPause'),
+  musicPlayIcon: document.getElementById('musicPlayIcon'),
+  musicPauseIcon: document.getElementById('musicPauseIcon'),
+  btnMusicBack5: document.getElementById('btnMusicBack5'),
+  musicTrackTitle: document.getElementById('musicTrackTitle'),
+  musicTimeCurrent: document.getElementById('musicTimeCurrent'),
+  musicSeekSlider: document.getElementById('musicSeekSlider'),
+  musicTimeTotal: document.getElementById('musicTimeTotal'),
+  musicVolumeSlider: document.getElementById('musicVolumeSlider'),
+  musicVolumeVal: document.getElementById('musicVolumeVal'),
+  btnMusicStop: document.getElementById('btnMusicStop'),
   chatDrawer: document.getElementById('chatDrawer'),
   closeChatBtn: document.getElementById('closeChatBtn'),
   chatMessages: document.getElementById('chatMessages'),
@@ -46,6 +66,11 @@ const els = {
   settingsDialog: document.getElementById('settingsDialog'),
   settingsForm: document.getElementById('settingsForm'),
   micSelect: document.getElementById('micSelect'),
+  inputChannelSelect: document.getElementById('inputChannelSelect'),
+  micGainSlider: document.getElementById('micGainSlider'),
+  micGainVal: document.getElementById('micGainVal'),
+  settingsMicMeterFill: document.getElementById('settingsMicMeterFill'),
+  settingsMicDbVal: document.getElementById('settingsMicDbVal'),
   speakerSelect: document.getElementById('speakerSelect'),
   cameraSelect: document.getElementById('cameraSelect'),
   exclusiveToggle: document.getElementById('exclusiveToggle'),
@@ -65,14 +90,28 @@ let settings = {
   speaker_device_id: null,
   camera_device_id: null,
   wasapi_exclusive: true,
+  input_channel_mode: 'auto',
+  mic_gain_db: 0,
   jitter_buffer_ms: 10,
   audio_enabled: true,
   video_enabled: true,
   output_volume: 1.0,
+  music_volume: 0.5,
 };
 
 const remotePeers = new Map();
 let toastTimer = null;
+let musicState = {
+  status: 'idle',
+  status_message: null,
+  title: null,
+  artist: null,
+  position_secs: 0,
+  duration_secs: 0,
+  volume: 0.5,
+};
+let isMusicSeeking = false;
+let musicVolTimer = null;
 
 function announce(msg) {
   els.liveStatus.textContent = msg;
@@ -175,12 +214,33 @@ async function refreshDevices() {
   }
 }
 
+function formatGainDb(db) {
+  const val = Math.round(Number(db) || 0);
+  return val > 0 ? `+${val} dB` : `${val} dB`;
+}
+
+function formatRateKhz(rate) {
+  if (!rate) return '?k';
+  const khz = rate / 1000;
+  return Number.isInteger(khz) ? `${khz}k` : `${khz.toFixed(1)}k`;
+}
+
+function formatModeLabel(st) {
+  if (!st || st.mode === 'inactive') return 'OFF';
+  if (st.mode === 'exclusive') return 'EXCL';
+  return st.raw_mode ? 'SHARED RAW' : 'SHARED';
+}
+
 function hydrateForms() {
   els.serverUrlInput.value = settings.server_url;
   els.roomInput.value = settings.room_id;
   els.nameInput.value = settings.peer_name;
   els.lobbyExclusiveToggle.checked = !!settings.wasapi_exclusive;
   els.exclusiveToggle.checked = !!settings.wasapi_exclusive;
+  els.inputChannelSelect.value = settings.input_channel_mode || 'auto';
+  const gainDb = Math.round(settings.mic_gain_db ?? 0);
+  els.micGainSlider.value = String(gainDb);
+  els.micGainVal.textContent = formatGainDb(gainDb);
   const volPct = Math.round((settings.output_volume ?? 1.0) * 100);
   els.volumeSlider.value = String(volPct);
   els.volumeVal.textContent = `${volPct}%`;
@@ -189,6 +249,77 @@ function hydrateForms() {
   els.btnMic.setAttribute('aria-pressed', String(!!settings.audio_enabled));
   els.btnCam.setAttribute('aria-pressed', String(!!settings.video_enabled));
   els.localMuteBadge.hidden = !!settings.audio_enabled;
+  const musicVolPct = Math.round((settings.music_volume ?? 0.5) * 100);
+  els.musicVolumeSlider.value = String(musicVolPct);
+  els.musicVolumeVal.textContent = `${musicVolPct}%`;
+}
+
+function formatTrackTime(secs) {
+  const total = Math.max(0, Math.floor(Number(secs) || 0));
+  const m = Math.floor(total / 60);
+  const s = String(total % 60).padStart(2, '0');
+  return `${m}:${s}`;
+}
+
+function renderMusicState(ev) {
+  musicState = { ...musicState, ...ev };
+  const status = musicState.status || 'idle';
+  const hasTrack = Boolean(musicState.title);
+  const isPlaying = status === 'playing';
+  const isLoading = status === 'loading';
+  const isError = status === 'error';
+
+  els.btnMusic.classList.toggle('is-playing', isPlaying);
+  els.btnMusicLoad.disabled = isLoading;
+
+  if (isLoading || isError) {
+    els.musicStatus.textContent = musicState.status_message || (isLoading ? 'Loading...' : 'Could not load track.');
+    els.musicStatus.classList.toggle('is-error', isError);
+    els.musicStatus.hidden = false;
+  } else {
+    els.musicStatus.hidden = true;
+    els.musicStatus.classList.remove('is-error');
+  }
+
+  els.musicPlayerRow.hidden = !hasTrack;
+  if (hasTrack) {
+    const label = musicState.artist ? `${musicState.artist} — ${musicState.title}` : musicState.title;
+    els.musicTrackTitle.textContent = label;
+    els.musicTrackTitle.title = label;
+    els.musicPlayIcon.hidden = isPlaying;
+    els.musicPauseIcon.hidden = !isPlaying;
+    els.btnMusicPlayPause.setAttribute('aria-label', isPlaying ? 'Pause track' : 'Play track');
+
+    const dur = Math.max(0, Number(musicState.duration_secs) || 0);
+    els.musicSeekSlider.max = String(dur > 0 ? dur : 100);
+    els.musicTimeTotal.textContent = formatTrackTime(dur);
+    if (!isMusicSeeking) {
+      const pos = Math.min(dur, Math.max(0, Number(musicState.position_secs) || 0));
+      els.musicSeekSlider.value = String(pos);
+      els.musicTimeCurrent.textContent = formatTrackTime(pos);
+    }
+  }
+
+  if (typeof musicState.volume === 'number' && !musicVolTimer) {
+    const pct = Math.round(Math.min(1, Math.max(0, musicState.volume)) * 100);
+    els.musicVolumeSlider.value = String(pct);
+    els.musicVolumeVal.textContent = `${pct}%`;
+  }
+}
+
+function resetMusicBar() {
+  els.musicBar.hidden = true;
+  els.btnMusic.setAttribute('aria-pressed', 'false');
+  els.musicUrlInput.value = '';
+  isMusicSeeking = false;
+  renderMusicState({
+    status: 'idle',
+    status_message: null,
+    title: null,
+    artist: null,
+    position_secs: 0,
+    duration_secs: 0,
+  });
 }
 
 function appendChatMessage(from, text, isSelf) {
@@ -213,6 +344,7 @@ function handleBackendEvent(ev) {
         els.roomView.hidden = true;
         els.lobbyView.hidden = false;
         if (els.chatDrawer.matches(':popover-open')) els.chatDrawer.hidePopover();
+        resetMusicBar();
       }
       break;
     case 'roomJoined':
@@ -248,14 +380,37 @@ function handleBackendEvent(ev) {
     case 'audioStatus': {
       const cap = ev.capture;
       const play = ev.playback;
-      const isExcl = cap.mode === 'exclusive' || play.mode === 'exclusive';
+      const isExcl = cap.mode === 'exclusive';
+      const isRaw = !isExcl && cap.mode === 'shared' && !!cap.raw_mode;
       els.audioModeBadge.classList.toggle('exclusive', isExcl);
-      els.audioModeBadge.textContent = `WASAPI: ${play.mode.toUpperCase()} (${play.buffer_ms.toFixed(1)} ms)`;
+      els.audioModeBadge.classList.toggle('shared-raw', isRaw);
+      const capBits = cap.valid_bits || cap.bits_per_sample || 32;
+      els.audioModeBadge.textContent =
+        `MIC: ${formatModeLabel(cap)} ${formatRateKhz(cap.sample_rate)} ${capBits}b ${cap.channels}ch (${cap.buffer_ms.toFixed(1)} ms)`;
+      const playBits = play.valid_bits || play.bits_per_sample || 32;
+      els.audioModeBadge.title =
+        `Mic: ${cap.device_name || 'Default'} — ${formatModeLabel(cap)} ${cap.sample_rate} Hz ${capBits}-bit ${cap.channels}ch (${cap.buffer_ms.toFixed(1)} ms)\n` +
+        `Speaker: ${play.device_name || 'Default'} — ${formatModeLabel(play)} ${play.sample_rate} Hz ${playBits}-bit ${play.channels}ch (${play.buffer_ms.toFixed(1)} ms)`;
       break;
     }
-    case 'micLevel':
-      els.micMeterFill.style.width = `${Math.round(Math.min(1, Math.max(0, ev.level)) * 100)}%`;
+    case 'micLevel': {
+      const pct = `${Math.round(Math.min(1, Math.max(0, ev.level)) * 100)}%`;
+      els.micMeterFill.style.width = pct;
+      if (els.settingsMicMeterFill) els.settingsMicMeterFill.style.width = pct;
+      const peakDb = typeof ev.peak_db === 'number' ? ev.peak_db : -96;
+      const rmsDb = typeof ev.rms_db === 'number' ? ev.rms_db : -96;
+      const chTag = ev.active_channel > 0 ? ` Ch${ev.active_channel}` : '';
+      const dbText = peakDb <= -80 ? `— dB${chTag}` : `${Math.round(peakDb)} dB${chTag}`;
+      if (els.micDbBadge) {
+        els.micDbBadge.textContent = ev.limiting ? `LIM ${Math.round(peakDb)} dB` : dbText;
+        els.micDbBadge.classList.toggle('limiting', !!ev.limiting);
+        els.micDbBadge.title = `Peak: ${peakDb.toFixed(1)} dBFS | RMS: ${rmsDb.toFixed(1)} dBFS`;
+      }
+      if (els.settingsMicDbVal) {
+        els.settingsMicDbVal.textContent = ev.limiting ? `LIM ${Math.round(peakDb)} dB` : dbText;
+      }
       break;
+    }
     case 'localVideoFrame':
       if (settings.video_enabled) {
         els.localVideoImg.src = ev.data_url;
@@ -278,6 +433,9 @@ function handleBackendEvent(ev) {
       if (!els.chatDrawer.matches(':popover-open') && !ev.is_self) {
         showToast(`${ev.from}: ${ev.text}`);
       }
+      break;
+    case 'musicState':
+      renderMusicState(ev);
       break;
     case 'error':
       showToast(ev.message);
@@ -405,6 +563,93 @@ els.btnCopyLink.addEventListener('click', async () => {
   }
 });
 
+els.btnMusic.addEventListener('click', () => {
+  const show = els.musicBar.hidden;
+  els.musicBar.hidden = !show;
+  els.btnMusic.setAttribute('aria-pressed', String(show));
+  if (show && !musicState.title) {
+    els.musicUrlInput.focus();
+  }
+});
+
+els.btnMusicCloseBar.addEventListener('click', () => {
+  els.musicBar.hidden = true;
+  els.btnMusic.setAttribute('aria-pressed', 'false');
+});
+
+els.musicLoadForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const url = els.musicUrlInput.value.trim();
+  if (!url) return;
+  try {
+    await invoke('music_load', { url });
+  } catch (err) {
+    renderMusicState({ status: 'error', status_message: String(err) });
+  }
+});
+
+els.btnMusicPlayPause.addEventListener('click', async () => {
+  try {
+    await invoke('music_set_playing', { playing: musicState.status !== 'playing' });
+  } catch (err) {
+    showToast(`Music toggle failed: ${err}`);
+  }
+});
+
+els.btnMusicBack5.addEventListener('click', async () => {
+  const target = Math.max(0, (Number(musicState.position_secs) || 0) - 5);
+  try {
+    await invoke('music_seek', { positionSecs: target });
+  } catch (err) {
+    showToast(`Seek failed: ${err}`);
+  }
+});
+
+els.musicSeekSlider.addEventListener('pointerdown', () => {
+  isMusicSeeking = true;
+});
+els.musicSeekSlider.addEventListener('input', () => {
+  isMusicSeeking = true;
+  els.musicTimeCurrent.textContent = formatTrackTime(els.musicSeekSlider.value);
+});
+const commitMusicSeek = async () => {
+  if (!isMusicSeeking) return;
+  const pos = Number(els.musicSeekSlider.value) || 0;
+  isMusicSeeking = false;
+  try {
+    await invoke('music_seek', { positionSecs: pos });
+  } catch (err) {
+    showToast(`Seek failed: ${err}`);
+  }
+};
+els.musicSeekSlider.addEventListener('change', commitMusicSeek);
+els.musicSeekSlider.addEventListener('pointerup', commitMusicSeek);
+
+els.musicVolumeSlider.addEventListener('input', () => {
+  const pct = Number(els.musicVolumeSlider.value);
+  els.musicVolumeVal.textContent = `${pct}%`;
+  const vol = pct / 100;
+  settings.music_volume = vol;
+  clearTimeout(musicVolTimer);
+  musicVolTimer = setTimeout(async () => {
+    musicVolTimer = null;
+    try {
+      await invoke('music_set_volume', { volume: vol });
+    } catch (err) {
+      showToast(`Music volume failed: ${err}`);
+    }
+  }, 60);
+});
+
+els.btnMusicStop.addEventListener('click', async () => {
+  els.musicUrlInput.value = '';
+  try {
+    await invoke('music_stop');
+  } catch (err) {
+    showToast(`Music stop failed: ${err}`);
+  }
+});
+
 els.btnChat.addEventListener('click', () => {
   if (els.chatDrawer.matches(':popover-open')) {
     els.chatDrawer.hidePopover();
@@ -444,6 +689,9 @@ els.btnSettings.addEventListener('click', openSettings);
 els.lobbySettingsBtn.addEventListener('click', openSettings);
 els.refreshDevicesBtn.addEventListener('click', refreshDevices);
 
+els.micGainSlider.addEventListener('input', () => {
+  els.micGainVal.textContent = formatGainDb(els.micGainSlider.value);
+});
 els.volumeSlider.addEventListener('input', () => {
   els.volumeVal.textContent = `${els.volumeSlider.value}%`;
 });
@@ -456,6 +704,8 @@ els.settingsForm.addEventListener('submit', async (e) => {
   settings = {
     ...settings,
     mic_device_id: els.micSelect.value || null,
+    input_channel_mode: els.inputChannelSelect.value || 'auto',
+    mic_gain_db: Number(els.micGainSlider.value),
     speaker_device_id: els.speakerSelect.value || null,
     camera_device_id: els.cameraSelect.value || null,
     wasapi_exclusive: els.exclusiveToggle.checked,
@@ -465,7 +715,7 @@ els.settingsForm.addEventListener('submit', async (e) => {
   els.lobbyExclusiveToggle.checked = settings.wasapi_exclusive;
   try {
     settings = await invoke('update_settings', { settings });
-    showToast('Settings saved');
+    showToast('Settings applied');
     els.settingsDialog.close();
   } catch (err) {
     showToast(`Failed to save settings: ${err}`);

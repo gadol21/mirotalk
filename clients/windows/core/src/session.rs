@@ -2,11 +2,15 @@
 //! low-latency WASAPI Opus 10 ms audio, and OpenH264 Media Foundation video.
 
 use crate::audio::{
-    ActiveAudioMode, AudioCaptureHandle, AudioPlaybackHandle, AudioStreamStatus, start_capture,
-    start_playback,
+    ActiveAudioMode, AudioCaptureHandle, AudioPlaybackHandle, AudioStreamStatus, CaptureControl,
+    MicMeterReading, start_capture, start_playback,
 };
 use crate::jitter::AudioJitterBuffer;
-use crate::sdp::apply_music_opus_sdp;
+use crate::music::{
+    MusicMixer, MusicSearchResult, MusicSnapshot, extract_youtube_video_id,
+    fetch_and_decode_youtube, search_youtube,
+};
+use crate::sdp::apply_music_opus_sdp_with_options;
 use crate::settings::ClientSettings;
 use crate::signaling::{
     AddPeerEvent, IceCandidateEvent, SessionDescriptionEvent, SignalingClient, SignalingEvent,
@@ -21,7 +25,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, mpsc};
@@ -81,6 +85,10 @@ pub enum AppEvent {
     },
     MicLevel {
         level: f32,
+        rms_db: f32,
+        peak_db: f32,
+        limiting: bool,
+        active_channel: u16,
     },
     LocalVideoFrame {
         data_url: String,
@@ -104,6 +112,10 @@ pub enum AppEvent {
         text: String,
         is_self: bool,
     },
+    MusicState(MusicSnapshot),
+    MusicSearchStatus {
+        message: Option<String>,
+    },
     Error {
         message: String,
     },
@@ -125,15 +137,23 @@ struct ActiveRoom {
     audio_muted: Arc<AtomicBool>,
     video_enabled: Arc<AtomicBool>,
     output_volume: Arc<Mutex<f32>>,
+    capture_control: Arc<Mutex<CaptureControl>>,
     jitter: Arc<Mutex<AudioJitterBuffer>>,
-    _capture_handle: Option<AudioCaptureHandle>,
-    _playback_handle: Option<AudioPlaybackHandle>,
+    opus_tx: mpsc::UnboundedSender<Vec<u8>>,
+    level_tx: mpsc::UnboundedSender<MicMeterReading>,
+    audio_status: Arc<RwLock<(AudioStreamStatus, AudioStreamStatus)>>,
+    mic_device_id: Option<String>,
+    speaker_device_id: Option<String>,
+    wasapi_exclusive: bool,
+    stereo_opus: bool,
+    capture_handle: Option<AudioCaptureHandle>,
+    playback_handle: Option<AudioPlaybackHandle>,
     _camera_handle: Option<VideoCaptureHandle>,
     stop_tasks: Arc<AtomicBool>,
 }
 
 impl ActiveRoom {
-    async fn shutdown(&self) {
+    async fn shutdown(mut self) {
         self.stop_tasks.store(true, Ordering::SeqCst);
         self.signaling.close();
         let pcs: Vec<Arc<RTCPeerConnection>> = {
@@ -143,6 +163,13 @@ impl ActiveRoom {
         for pc in pcs {
             let _ = pc.close().await;
         }
+        let cap = self.capture_handle.take();
+        let play = self.playback_handle.take();
+        let _ = tokio::task::spawn_blocking(move || {
+            drop(cap);
+            drop(play);
+        })
+        .await;
     }
 }
 
@@ -150,15 +177,20 @@ impl ActiveRoom {
 pub struct MiroTalkController {
     settings: RwLock<ClientSettings>,
     active: RwLock<Option<ActiveRoom>>,
+    music: Arc<MusicMixer>,
+    music_load_gen: Arc<AtomicU64>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
 }
 
 impl MiroTalkController {
     pub fn new(event_tx: mpsc::UnboundedSender<AppEvent>) -> Self {
         let settings = ClientSettings::load();
+        let music = Arc::new(MusicMixer::new(settings.music_volume));
         Self {
             settings: RwLock::new(settings),
             active: RwLock::new(None),
+            music,
+            music_load_gen: Arc::new(AtomicU64::new(0)),
             event_tx,
         }
     }
@@ -170,14 +202,109 @@ impl MiroTalkController {
     pub async fn update_settings(&self, mut next: ClientSettings) -> Result<ClientSettings> {
         next.clamp();
         next.save()?;
-        if let Some(room) = self.active.read().await.as_ref() {
-            if let Ok(mut vol) = room.output_volume.lock() {
-                *vol = next.output_volume;
-            }
-            if let Ok(mut jb) = room.jitter.lock() {
-                jb.set_target_ms(next.jitter_buffer_ms);
+
+        let mut new_audio_status: Option<(AudioStreamStatus, AudioStreamStatus)> = None;
+        let mut errors: Vec<String> = Vec::new();
+
+        {
+            let mut active_guard = self.active.write().await;
+            if let Some(room) = active_guard.as_mut() {
+                if let Ok(mut vol) = room.output_volume.lock() {
+                    *vol = next.output_volume;
+                }
+                if let Ok(mut jb) = room.jitter.lock() {
+                    jb.set_target_ms(next.jitter_buffer_ms);
+                }
+                if let Ok(mut ctrl) = room.capture_control.lock() {
+                    ctrl.gain_db = next.mic_gain_db;
+                    ctrl.channel_mode = next.input_channel_mode;
+                }
+
+                let want_stereo = next.input_channel_mode.is_stereo();
+                let restart_capture = room.mic_device_id != next.mic_device_id
+                    || room.wasapi_exclusive != next.wasapi_exclusive
+                    || room.stereo_opus != want_stereo;
+                let restart_playback = room.speaker_device_id != next.speaker_device_id
+                    || room.wasapi_exclusive != next.wasapi_exclusive;
+
+                if restart_capture {
+                    let old_cap = room.capture_handle.take();
+                    let mic_id = next.mic_device_id.clone();
+                    let exclusive = next.wasapi_exclusive;
+                    let muted = room.audio_muted.clone();
+                    let control = room.capture_control.clone();
+                    let music = self.music.clone();
+                    let opus_tx = room.opus_tx.clone();
+                    let level_tx = room.level_tx.clone();
+
+                    let res = tokio::task::spawn_blocking(move || {
+                        drop(old_cap);
+                        start_capture(mic_id, exclusive, muted, control, music, opus_tx, level_tx)
+                    })
+                    .await
+                    .map_err(|e| anyhow!("audio capture restart join error: {e}"))?;
+
+                    match res {
+                        Ok(handle) => {
+                            let status = handle.status.clone();
+                            room.capture_handle = Some(handle);
+                            room.audio_status.write().await.0 = status;
+                        }
+                        Err(err) => {
+                            warn!("Audio capture hot-swap failed: {err}");
+                            room.audio_status.write().await.0 = inactive_capture_status();
+                            errors.push(format!("Microphone error: {err}"));
+                        }
+                    }
+                    room.mic_device_id = next.mic_device_id.clone();
+                    room.stereo_opus = want_stereo;
+                }
+
+                if restart_playback {
+                    let old_play = room.playback_handle.take();
+                    let spk_id = next.speaker_device_id.clone();
+                    let exclusive = next.wasapi_exclusive;
+                    let volume = room.output_volume.clone();
+                    let jitter = room.jitter.clone();
+                    let music = self.music.clone();
+
+                    let res = tokio::task::spawn_blocking(move || {
+                        drop(old_play);
+                        start_playback(spk_id, exclusive, volume, jitter, music)
+                    })
+                    .await
+                    .map_err(|e| anyhow!("audio playback restart join error: {e}"))?;
+
+                    match res {
+                        Ok(handle) => {
+                            let status = handle.status.clone();
+                            room.playback_handle = Some(handle);
+                            room.audio_status.write().await.1 = status;
+                        }
+                        Err(err) => {
+                            warn!("Audio playback hot-swap failed: {err}");
+                            room.audio_status.write().await.1 = inactive_playback_status();
+                            errors.push(format!("Speaker error: {err}"));
+                        }
+                    }
+                    room.speaker_device_id = next.speaker_device_id.clone();
+                }
+
+                if restart_capture || restart_playback {
+                    self.music.sync_capture_to_playback();
+                    room.wasapi_exclusive = next.wasapi_exclusive;
+                    new_audio_status = Some(room.audio_status.read().await.clone());
+                }
             }
         }
+
+        for message in errors {
+            self.emit(AppEvent::Error { message });
+        }
+        if let Some((capture, playback)) = new_audio_status {
+            self.emit(AppEvent::AudioStatus { capture, playback });
+        }
+
         *self.settings.write().await = next.clone();
         Ok(next)
     }
@@ -202,9 +329,11 @@ impl MiroTalkController {
             .await
             .context("Failed to connect to MiroTalk signaling server")?;
 
+        let stereo_opus = settings.input_channel_mode.is_stereo();
+
         // Build WebRTC MediaEngine with Opus 48 kHz + H.264 Baseline only (no VP8/VP9).
         let mut media_engine = MediaEngine::default();
-        register_mirotalk_codecs(&mut media_engine)?;
+        register_mirotalk_codecs(&mut media_engine, stereo_opus)?;
         let mut registry = Registry::new();
         registry = register_default_interceptors(registry, &mut media_engine)?;
         let api = Arc::new(
@@ -245,18 +374,24 @@ impl MiroTalkController {
         let audio_muted = Arc::new(AtomicBool::new(!settings.audio_enabled));
         let video_enabled = Arc::new(AtomicBool::new(settings.video_enabled));
         let output_volume = Arc::new(Mutex::new(settings.output_volume));
+        let capture_control = Arc::new(Mutex::new(CaptureControl {
+            gain_db: settings.mic_gain_db,
+            channel_mode: settings.input_channel_mode,
+        }));
         let jitter = Arc::new(Mutex::new(AudioJitterBuffer::new(settings.jitter_buffer_ms)));
 
         // Start native WASAPI capture + playback.
         let (opus_tx, mut opus_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (level_tx, mut level_rx) = mpsc::unbounded_channel::<f32>();
+        let (level_tx, mut level_rx) = mpsc::unbounded_channel::<MicMeterReading>();
 
         let capture_handle = match start_capture(
             settings.mic_device_id.clone(),
             settings.wasapi_exclusive,
             audio_muted.clone(),
-            opus_tx,
-            level_tx,
+            capture_control.clone(),
+            self.music.clone(),
+            opus_tx.clone(),
+            level_tx.clone(),
         ) {
             Ok(h) => Some(h),
             Err(err) => {
@@ -273,6 +408,7 @@ impl MiroTalkController {
             settings.wasapi_exclusive,
             output_volume.clone(),
             jitter.clone(),
+            self.music.clone(),
         ) {
             Ok(h) => Some(h),
             Err(err) => {
@@ -287,25 +423,19 @@ impl MiroTalkController {
         let capture_status = capture_handle
             .as_ref()
             .map(|h| h.status.clone())
-            .unwrap_or(AudioStreamStatus {
-                mode: ActiveAudioMode::Inactive,
-                sample_rate: 48_000,
-                channels: 1,
-                buffer_ms: 0.0,
-            });
+            .unwrap_or_else(inactive_capture_status);
         let playback_status = playback_handle
             .as_ref()
             .map(|h| h.status.clone())
-            .unwrap_or(AudioStreamStatus {
-                mode: ActiveAudioMode::Inactive,
-                sample_rate: 48_000,
-                channels: 2,
-                buffer_ms: 0.0,
-            });
+            .unwrap_or_else(inactive_playback_status);
+        let audio_status = Arc::new(RwLock::new((
+            capture_status.clone(),
+            playback_status.clone(),
+        )));
 
         self.emit(AppEvent::AudioStatus {
-            capture: capture_status.clone(),
-            playback: playback_status.clone(),
+            capture: capture_status,
+            playback: playback_status,
         });
 
         // Start native Media Foundation camera capture + OpenH264 encoding.
@@ -365,10 +495,16 @@ impl MiroTalkController {
         let stop_level = stop_tasks.clone();
         tokio::spawn(async move {
             while !stop_level.load(Ordering::Relaxed) {
-                let Some(level) = level_rx.recv().await else {
+                let Some(reading) = level_rx.recv().await else {
                     break;
                 };
-                let _ = ev_level.send(AppEvent::MicLevel { level });
+                let _ = ev_level.send(AppEvent::MicLevel {
+                    level: reading.level,
+                    rms_db: reading.rms_db,
+                    peak_db: reading.peak_db,
+                    limiting: reading.limiting,
+                    active_channel: reading.active_channel,
+                });
             }
         });
 
@@ -387,11 +523,13 @@ impl MiroTalkController {
         // Periodic telemetry (jitter buffer depth & WASAPI mode) to UI HUD.
         let ev_stats = self.event_tx.clone();
         let jb_stats = jitter.clone();
+        let status_stats = audio_status.clone();
         let stop_stats = stop_tasks.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             while !stop_stats.load(Ordering::Relaxed) {
                 ticker.tick().await;
+                let (cap_st, play_st) = status_stats.read().await.clone();
                 if let Ok(jb) = jb_stats.lock() {
                     let s = jb.stats();
                     let _ = ev_stats.send(AppEvent::LatencyStats {
@@ -399,11 +537,29 @@ impl MiroTalkController {
                         jitter_target_ms: (s.target_frames as u16) * 10,
                         underruns: s.underruns,
                         late_drops: s.late_drops,
-                        capture_mode: capture_status.mode,
-                        playback_mode: playback_status.mode,
-                        capture_buffer_ms: capture_status.buffer_ms,
-                        playback_buffer_ms: playback_status.buffer_ms,
+                        capture_mode: cap_st.mode,
+                        playback_mode: play_st.mode,
+                        capture_buffer_ms: cap_st.buffer_ms,
+                        playback_buffer_ms: play_st.buffer_ms,
                     });
+                }
+            }
+        });
+
+        // Periodic music playback progress emitter (250 ms when playing, or on status transition).
+        let ev_music = self.event_tx.clone();
+        let music_tick = self.music.clone();
+        let stop_music_tick = stop_tasks.clone();
+        let _ = ev_music.send(AppEvent::MusicState(music_tick.snapshot()));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(250));
+            let mut last_status = music_tick.snapshot().status;
+            while !stop_music_tick.load(Ordering::Relaxed) {
+                ticker.tick().await;
+                let snap = music_tick.snapshot();
+                if snap.status == "playing" || snap.status != last_status {
+                    last_status = snap.status.clone();
+                    let _ = ev_music.send(AppEvent::MusicState(snap));
                 }
             }
         });
@@ -467,6 +623,7 @@ impl MiroTalkController {
                             jitter_for_loop.clone(),
                             ev_for_loop.clone(),
                             stop_for_loop.clone(),
+                            stereo_opus,
                         )
                         .await
                         {
@@ -481,6 +638,7 @@ impl MiroTalkController {
                             sd_ev,
                             sig_for_loop.clone(),
                             peers_for_loop.clone(),
+                            stereo_opus,
                         )
                         .await
                         {
@@ -541,9 +699,17 @@ impl MiroTalkController {
             audio_muted,
             video_enabled,
             output_volume,
+            capture_control,
             jitter,
-            _capture_handle: capture_handle,
-            _playback_handle: playback_handle,
+            opus_tx,
+            level_tx,
+            audio_status,
+            mic_device_id: settings.mic_device_id,
+            speaker_device_id: settings.speaker_device_id,
+            wasapi_exclusive: settings.wasapi_exclusive,
+            stereo_opus,
+            capture_handle,
+            playback_handle,
             _camera_handle: camera_handle,
             stop_tasks,
         });
@@ -552,6 +718,7 @@ impl MiroTalkController {
     }
 
     pub async fn leave_room(&self) {
+        self.music_stop();
         if let Some(room) = self.active.write().await.take() {
             room.shutdown().await;
             self.emit(AppEvent::ConnectionState {
@@ -559,6 +726,94 @@ impl MiroTalkController {
                 detail: None,
             });
         }
+    }
+
+    pub async fn music_search(&self, query: String) -> Result<Vec<MusicSearchResult>> {
+        let ev_status = self.event_tx.clone();
+        let on_status: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |msg: String| {
+            let _ = ev_status.send(AppEvent::MusicSearchStatus { message: Some(msg) });
+        });
+        let res = search_youtube(&query, on_status).await;
+        self.emit(AppEvent::MusicSearchStatus { message: None });
+        res
+    }
+
+    pub async fn music_load(&self, url: String) -> Result<()> {
+        extract_youtube_video_id(&url)?;
+
+        let my_gen = self.music_load_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.music.set_loading("Loading track from YouTube...");
+        self.emit(AppEvent::MusicState(self.music.snapshot()));
+
+        let music = self.music.clone();
+        let load_gen = self.music_load_gen.clone();
+        let ev_tx = self.event_tx.clone();
+
+        tokio::spawn(async move {
+            let music_status = music.clone();
+            let load_gen_status = load_gen.clone();
+            let ev_status = ev_tx.clone();
+            let on_status: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |msg: String| {
+                if load_gen_status.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                music_status.set_loading(msg);
+                let _ = ev_status.send(AppEvent::MusicState(music_status.snapshot()));
+            });
+
+            match fetch_and_decode_youtube(&url, on_status).await {
+                Ok(track) => {
+                    if load_gen.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    music.load_track_and_play(track);
+                    let _ = ev_tx.send(AppEvent::MusicState(music.snapshot()));
+                }
+                Err(err) => {
+                    if load_gen.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    let msg = err.to_string();
+                    warn!("Music load failed: {msg}");
+                    music.set_error(msg);
+                    let _ = ev_tx.send(AppEvent::MusicState(music.snapshot()));
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    pub fn music_set_playing(&self, playing: bool) {
+        self.music.set_playing(playing);
+        self.emit(AppEvent::MusicState(self.music.snapshot()));
+    }
+
+    pub fn music_seek(&self, position_secs: f64) {
+        self.music.seek_secs(position_secs);
+        self.emit(AppEvent::MusicState(self.music.snapshot()));
+    }
+
+    pub async fn music_set_volume(&self, volume: f32) -> Result<()> {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        self.music.set_volume(clamped);
+        {
+            let mut s = self.settings.write().await;
+            s.music_volume = clamped;
+            let _ = s.save();
+        }
+        self.emit(AppEvent::MusicState(self.music.snapshot()));
+        Ok(())
+    }
+
+    pub fn music_stop(&self) {
+        self.music_load_gen.fetch_add(1, Ordering::SeqCst);
+        self.music.stop();
+        self.emit(AppEvent::MusicState(self.music.snapshot()));
     }
 
     pub async fn set_audio_enabled(&self, enabled: bool) -> Result<()> {
@@ -635,6 +890,32 @@ impl MiroTalkController {
     }
 }
 
+fn inactive_capture_status() -> AudioStreamStatus {
+    AudioStreamStatus {
+        mode: ActiveAudioMode::Inactive,
+        raw_mode: false,
+        sample_rate: 48_000,
+        channels: 1,
+        bits_per_sample: 32,
+        valid_bits: 32,
+        buffer_ms: 0.0,
+        device_name: "None".to_string(),
+    }
+}
+
+fn inactive_playback_status() -> AudioStreamStatus {
+    AudioStreamStatus {
+        mode: ActiveAudioMode::Inactive,
+        raw_mode: false,
+        sample_rate: 48_000,
+        channels: 2,
+        bits_per_sample: 32,
+        valid_bits: 32,
+        buffer_ms: 0.0,
+        device_name: "None".to_string(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_add_peer(
     ev: AddPeerEvent,
@@ -646,6 +927,7 @@ async fn handle_add_peer(
     jitter: Arc<Mutex<AudioJitterBuffer>>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
     stop_tasks: Arc<AtomicBool>,
+    stereo_opus: bool,
 ) -> Result<()> {
     let peer_id = ev.peer_id.clone();
     info!(
@@ -866,7 +1148,7 @@ async fn handle_add_peer(
     if ev.should_create_offer {
         let offer = pc.create_offer(None).await?;
         pc.set_local_description(offer.clone()).await?;
-        let tuned_sdp = apply_music_opus_sdp(&offer.sdp);
+        let tuned_sdp = apply_music_opus_sdp_with_options(&offer.sdp, stereo_opus);
         signaling.relay_sdp(&peer_id, "offer", &tuned_sdp)?;
     }
 
@@ -902,8 +1184,9 @@ async fn handle_session_description(
     ev: SessionDescriptionEvent,
     signaling: SignalingClient,
     peers: Arc<RwLock<HashMap<String, PeerState>>>,
+    stereo_opus: bool,
 ) -> Result<()> {
-    let tuned_sdp = apply_music_opus_sdp(&ev.sdp);
+    let tuned_sdp = apply_music_opus_sdp_with_options(&ev.sdp, stereo_opus);
     let desc = match ev.sdp_type.as_str() {
         "offer" => RTCSessionDescription::offer(tuned_sdp)?,
         "answer" => RTCSessionDescription::answer(tuned_sdp)?,
@@ -939,7 +1222,7 @@ async fn handle_session_description(
     if ev.sdp_type == "offer" {
         let answer = pc.create_answer(None).await?;
         pc.set_local_description(answer.clone()).await?;
-        let tuned_sdp = apply_music_opus_sdp(&answer.sdp);
+        let tuned_sdp = apply_music_opus_sdp_with_options(&answer.sdp, stereo_opus);
         signaling.relay_sdp(&ev.peer_id, "answer", &tuned_sdp)?;
     }
 
@@ -974,15 +1257,19 @@ async fn handle_ice_candidate(
 }
 
 /// Register only Opus 48 kHz and H.264 Baseline codecs so browsers/iOS Safari never negotiate VP8/VP9.
-pub(crate) fn register_mirotalk_codecs(media_engine: &mut MediaEngine) -> Result<()> {
+pub(crate) fn register_mirotalk_codecs(media_engine: &mut MediaEngine, stereo: bool) -> Result<()> {
+    let opus_fmtp = if stereo {
+        "minptime=10;useinbandfec=0;usedtx=0;cbr=1;stereo=1;sprop-stereo=1;maxaveragebitrate=256000"
+    } else {
+        "minptime=10;useinbandfec=0;usedtx=0;cbr=1;maxaveragebitrate=128000"
+    };
     media_engine.register_codec(
         RTCRtpCodecParameters {
             capability: RTCRtpCodecCapability {
                 mime_type: MIME_TYPE_OPUS.to_owned(),
                 clock_rate: 48_000,
                 channels: 2,
-                sdp_fmtp_line:
-                    "minptime=10;useinbandfec=0;usedtx=0;cbr=1;maxaveragebitrate=128000".to_owned(),
+                sdp_fmtp_line: opus_fmtp.to_owned(),
                 rtcp_feedback: vec![],
             },
             payload_type: 111,
@@ -1055,7 +1342,7 @@ mod tests {
     async fn offer_answer_loopback_uses_opus_and_h264_only() {
         let make_pc = || async {
             let mut me = MediaEngine::default();
-            register_mirotalk_codecs(&mut me).unwrap();
+            register_mirotalk_codecs(&mut me, false).unwrap();
             let reg = register_default_interceptors(Registry::new(), &mut me).unwrap();
             let api = APIBuilder::new()
                 .with_media_engine(me)
@@ -1118,7 +1405,7 @@ mod tests {
 
         let offer = pc1.create_offer(None).await.unwrap();
         pc1.set_local_description(offer.clone()).await.unwrap();
-        let tuned_offer_sdp = apply_music_opus_sdp(&offer.sdp);
+        let tuned_offer_sdp = apply_music_opus_sdp_with_options(&offer.sdp, false);
         assert!(tuned_offer_sdp.contains("opus/48000"));
         assert!(tuned_offer_sdp.contains("H264/90000"));
         assert!(tuned_offer_sdp.contains("a=ptime:10"));
@@ -1130,7 +1417,7 @@ mod tests {
             .unwrap();
         let answer = pc2.create_answer(None).await.unwrap();
         pc2.set_local_description(answer.clone()).await.unwrap();
-        let tuned_answer_sdp = apply_music_opus_sdp(&answer.sdp);
+        let tuned_answer_sdp = apply_music_opus_sdp_with_options(&answer.sdp, false);
         assert!(tuned_answer_sdp.contains("opus/48000"));
         assert!(tuned_answer_sdp.contains("H264/90000"));
         assert!(tuned_answer_sdp.contains("a=ptime:10"));
