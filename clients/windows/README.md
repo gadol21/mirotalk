@@ -81,3 +81,11 @@ cargo tauri build
 - **Enable WASAPI Exclusive Mode** (enabled by default in Settings). If another app is holding the audio device or the driver does not support exclusive 48 kHz, the app automatically falls back to low-latency WASAPI Shared mode and displays the active mode (`WASAPI Exclusive` vs `WASAPI Shared`) in the top HUD.
 - **Check Windows Sound Settings** if Exclusive Mode falls back: *Sound Settings → More sound settings → Device Properties → Advanced* → enable *"Allow applications to take exclusive control of this device"*.
 - **Target Jitter Buffer:** Start at **10 ms** on Ethernet or strong Wi-Fi. Raise to **20–30 ms** in Settings only if you hear clicks/dropouts on unstable student Wi-Fi.
+
+## Built-in YouTube / YouTube Music Player
+
+Click the **Music note** button in the call toolbar and paste any `youtube.com` or `music.youtube.com` link (recorded tracks up to 30 minutes).
+
+- **Keeps WASAPI Exclusive Mode active:** Audio is decoded in Rust to 48 kHz stereo PCM and mixed directly into both your local headphone output (`0 ms` local delay) and the outgoing WebRTC audio sent to the student — even when your microphone is muted.
+- **Zero student setup or ads:** Students listen directly inside their regular browser call with no logins, subscriptions, or YouTube embeds.
+- **One-time automatic setup:** On first play, the client automatically downloads standalone `yt-dlp.exe` and `deno.exe` (into `%APPDATA%\MiroTalkMusic\bin\`) and caches decoded tracks under `%APPDATA%\MiroTalkMusic\cache\` (up to 500 MB, oldest evicted automatically).

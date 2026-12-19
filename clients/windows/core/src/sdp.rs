@@ -1,14 +1,20 @@
 //! Low-latency music/voice Opus SDP tuning matching `public/js/lowLatencyAudio.js`.
 
 pub const MUSIC_OPUS_BITRATE: u32 = 128_000;
+pub const MUSIC_OPUS_STEREO_BITRATE: u32 = 256_000;
 pub const MUSIC_OPUS_PTIME_MS: u32 = 10;
 
 /// Tune Opus SDP parameters inside the `m=audio` section:
 /// - 10 ms frames (`a=ptime:10`, `a=maxptime:10`, `minptime=10`)
-/// - 128 kbps constant bitrate at 48 kHz (`maxaveragebitrate=128000`, `cbr=1`)
+/// - 128 kbps mono / 256 kbps stereo at 48 kHz (`maxaveragebitrate`, `cbr=1`)
 /// - DTX off (`usedtx=0`) so quiet sustained notes are never cut
 /// - In-band FEC off (`useinbandfec=0`) to avoid extra lookahead delay
 pub fn apply_music_opus_sdp(sdp: &str) -> String {
+    apply_music_opus_sdp_with_options(sdp, false)
+}
+
+/// Same as [`apply_music_opus_sdp`], optionally negotiating stereo Opus decoding (`stereo=1;sprop-stereo=1`).
+pub fn apply_music_opus_sdp_with_options(sdp: &str, stereo: bool) -> String {
     if sdp.is_empty() {
         return String::new();
     }
@@ -49,7 +55,7 @@ pub fn apply_music_opus_sdp(sdp: &str) -> String {
         return sdp.to_string();
     };
 
-    let managed = [
+    let managed_base = [
         "minptime",
         "maxaveragebitrate",
         "maxplaybackrate",
@@ -73,22 +79,38 @@ pub fn apply_music_opus_sdp(sdp: &str) -> String {
                     .unwrap_or("")
                     .trim()
                     .to_ascii_lowercase();
-                !managed.contains(&key.as_str())
+                if managed_base.contains(&key.as_str()) {
+                    return false;
+                }
+                if stereo && (key == "stereo" || key == "sprop-stereo") {
+                    return false;
+                }
+                true
             })
             .map(ToString::to_string)
             .collect(),
         None => Vec::new(),
     };
 
+    let bitrate = if stereo {
+        MUSIC_OPUS_STEREO_BITRATE
+    } else {
+        MUSIC_OPUS_BITRATE
+    };
+
     params.extend([
         format!("minptime={MUSIC_OPUS_PTIME_MS}"),
-        format!("maxaveragebitrate={MUSIC_OPUS_BITRATE}"),
+        format!("maxaveragebitrate={bitrate}"),
         "maxplaybackrate=48000".to_string(),
         "sprop-maxcapturerate=48000".to_string(),
         "usedtx=0".to_string(),
         "useinbandfec=0".to_string(),
         "cbr=1".to_string(),
     ]);
+    if stereo {
+        params.push("stereo=1".to_string());
+        params.push("sprop-stereo=1".to_string());
+    }
 
     let next_fmtp = format!("{fmtp_prefix}{}", params.join(";"));
     if let Some(idx) = fmtp_idx {
@@ -163,5 +185,14 @@ mod tests {
         let tuned = apply_music_opus_sdp(sample);
         assert!(tuned.contains("a=fmtp:111 minptime=10;maxaveragebitrate=128000;"));
         assert!(tuned.contains("a=ptime:10\na=maxptime:10"));
+    }
+
+    #[test]
+    fn enables_stereo_and_256k_bitrate_when_requested() {
+        let sample = "v=0\nm=audio 9 UDP/TLS/RTP/SAVPF 111\na=rtpmap:111 opus/48000/2\na=fmtp:111 stereo=0;minptime=20\n";
+        let tuned = apply_music_opus_sdp_with_options(sample, true);
+        assert!(tuned.contains("maxaveragebitrate=256000"));
+        assert!(tuned.contains("stereo=1;sprop-stereo=1"));
+        assert!(!tuned.contains("stereo=0"));
     }
 }

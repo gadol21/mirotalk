@@ -76,8 +76,11 @@
         <div class="telemetry-hud" title="Live native Windows audio engine metrics">
           <span id="audioModeBadge" class="hud-chip">WASAPI: —</span>
           <span id="jitterBadge" class="hud-chip">Jitter buf: 10 ms</span>
-          <div class="mic-meter-wrap" aria-label="Microphone input level">
-            <div id="micMeterFill" class="mic-meter-fill"></div>
+          <div class="mic-meter-group" aria-label="Microphone input level">
+            <div class="mic-meter-wrap">
+              <div id="micMeterFill" class="mic-meter-fill"></div>
+            </div>
+            <span id="micDbBadge" class="hud-chip mic-db-chip">— dB</span>
           </div>
         </div>
       </header>
@@ -99,6 +102,98 @@
 
       <!-- MiroTalk-style Floating Bottom Toolbar -->
       <footer class="toolbar-dock">
+        <section id="musicBar" class="music-bar" aria-label="YouTube Music player" hidden>
+          <form id="musicLoadForm" class="music-load-row">
+            <input
+              id="musicUrlInput"
+              type="url"
+              placeholder="Paste YouTube or YouTube Music link..."
+              autocomplete="off"
+              aria-label="YouTube or YouTube Music link"
+            />
+            <button id="btnMusicLoad" type="submit" class="btn-primary btn-sm">Play</button>
+            <button id="btnMusicCloseBar" type="button" class="icon-close music-close-btn" aria-label="Hide music panel">&times;</button>
+          </form>
+
+          <p id="musicStatus" class="music-status" hidden></p>
+
+          <div id="musicPlayerRow" class="music-player-row" hidden>
+            <button
+              id="btnMusicPlayPause"
+              type="button"
+              class="music-icon-btn music-play-btn"
+              aria-label="Play or pause track"
+              title="Play / Pause"
+            >
+              <svg id="musicPlayIcon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+                <polygon points="6 4 20 12 6 20 6 4" />
+              </svg>
+              <svg id="musicPauseIcon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true" hidden>
+                <rect x="6" y="4" width="4" height="16" rx="1" />
+                <rect x="14" y="4" width="4" height="16" rx="1" />
+              </svg>
+            </button>
+            <button
+              id="btnMusicBack5"
+              type="button"
+              class="music-text-btn"
+              aria-label="Rewind 5 seconds"
+              title="Rewind 5 seconds"
+            >
+              -5s
+            </button>
+
+            <div class="music-track-col">
+              <div class="music-track-meta">
+                <span id="musicTrackTitle" class="music-track-title"></span>
+                <span class="music-time">
+                  <span id="musicTimeCurrent">0:00</span> / <span id="musicTimeTotal">0:00</span>
+                </span>
+              </div>
+              <input
+                id="musicSeekSlider"
+                class="music-seek-slider"
+                type="range"
+                min="0"
+                max="100"
+                step="0.5"
+                value="0"
+                aria-label="Seek track position"
+              />
+            </div>
+
+            <div class="music-volume-group" aria-label="Music volume">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+              </svg>
+              <input
+                id="musicVolumeSlider"
+                class="music-volume-slider"
+                type="range"
+                min="0"
+                max="100"
+                step="2"
+                value="50"
+                aria-label="Music volume"
+              />
+              <span id="musicVolumeVal" class="music-volume-val">50%</span>
+            </div>
+
+            <button
+              id="btnMusicStop"
+              type="button"
+              class="music-icon-btn"
+              aria-label="Stop and clear track"
+              title="Stop"
+            >
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true">
+                <rect x="5" y="5" width="14" height="14" rx="2" />
+              </svg>
+            </button>
+          </div>
+        </section>
+
         <div
           id="callToolbar"
           role="toolbar"
@@ -149,6 +244,20 @@
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                 <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
                 <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+              </svg>
+            </button>
+            <button
+              id="btnMusic"
+              type="button"
+              class="tool-btn"
+              aria-pressed="false"
+              aria-label="Music player"
+              title="Play YouTube / YouTube Music"
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M9 18V5l12-2v13" />
+                <circle cx="6" cy="18" r="3" />
+                <circle cx="18" cy="16" r="3" />
               </svg>
             </button>
             <button
@@ -231,13 +340,36 @@
               <select id="micSelect"></select>
             </label>
             <label class="field">
+              <span>Input channel mapping</span>
+              <select id="inputChannelSelect">
+                <option value="auto">Auto (Smart Mono — full 0 dB on active input)</option>
+                <option value="channel1">Input 1 (Ch 1 / Left — 0 dB unity)</option>
+                <option value="channel2">Input 2 (Ch 2 / Right — 0 dB unity)</option>
+                <option value="mix12">Mix Input 1 + Input 2 (Mono)</option>
+                <option value="stereo">Stereo (Input 1 &amp; 2 — rejoin for stereo SDP)</option>
+              </select>
+              <small class="field-hint">Prevents -6 to -18 dB volume loss when your XLR mic is plugged into Input 1 of a multi-channel audio interface.</small>
+            </label>
+            <label class="field">
+              <span>Microphone input gain: <strong id="micGainVal">0 dB</strong></span>
+              <input id="micGainSlider" type="range" min="-12" max="24" step="1" value="0" />
+              <small class="field-hint">Boost conservatively gained pro mics cleanly. Protected by a transparent -1 dBFS soft limiter; aim for -12 to -6 dB peaks.</small>
+            </label>
+            <div class="settings-meter-row" aria-label="Live microphone level">
+              <span>Live mic peak:</span>
+              <div class="mic-meter-wrap settings-meter-wrap">
+                <div id="settingsMicMeterFill" class="mic-meter-fill"></div>
+              </div>
+              <strong id="settingsMicDbVal">— dB</strong>
+            </div>
+            <label class="field">
               <span>Speaker / headphones output</span>
               <select id="speakerSelect"></select>
             </label>
             <label class="switch-row">
               <span>
                 <strong>WASAPI Exclusive Mode</strong>
-                <small>Lowest driver latency (~3–5 ms). Requires rejoining room to switch driver mode.</small>
+                <small>Lowest driver latency (~3–5 ms). Applies live on Save; falls back to RAW Shared if busy.</small>
               </span>
               <input id="exclusiveToggle" class="toggle" type="checkbox" />
             </label>

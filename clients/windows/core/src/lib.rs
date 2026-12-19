@@ -2,6 +2,7 @@
 
 pub mod audio;
 pub mod jitter;
+pub mod music;
 pub mod sdp;
 pub mod session;
 pub mod settings;
