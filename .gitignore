@@ -25,3 +25,7 @@ output
 env.txt
 
 .idea
+
+# Rust Windows native client
+clients/windows/target/
+clients/windows/app/gen/
