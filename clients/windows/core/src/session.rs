@@ -7,8 +7,8 @@ use crate::audio::{
 };
 use crate::jitter::AudioJitterBuffer;
 use crate::music::{
-    MusicMixer, MusicSearchResult, MusicSnapshot, extract_youtube_video_id,
-    fetch_and_decode_youtube, search_youtube,
+    MusicLoadError, MusicMixer, MusicSearchResult, MusicSnapshot, YoutubeAuthStatus,
+    extract_youtube_video_id, fetch_and_decode_youtube, search_youtube, search_youtube_via_server,
 };
 use crate::sdp::apply_music_opus_sdp_with_options;
 use crate::settings::ClientSettings;
@@ -116,6 +116,7 @@ pub enum AppEvent {
     MusicSearchStatus {
         message: Option<String>,
     },
+    YoutubeAuthStatus(YoutubeAuthStatus),
     Error {
         message: String,
     },
@@ -179,6 +180,7 @@ pub struct MiroTalkController {
     active: RwLock<Option<ActiveRoom>>,
     music: Arc<MusicMixer>,
     music_load_gen: Arc<AtomicU64>,
+    pending_auth_url: Arc<Mutex<Option<String>>>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
 }
 
@@ -191,6 +193,7 @@ impl MiroTalkController {
             active: RwLock::new(None),
             music,
             music_load_gen: Arc::new(AtomicU64::new(0)),
+            pending_auth_url: Arc::new(Mutex::new(None)),
             event_tx,
         }
     }
@@ -729,6 +732,14 @@ impl MiroTalkController {
     }
 
     pub async fn music_search(&self, query: String) -> Result<Vec<MusicSearchResult>> {
+        let server_url = self.settings.read().await.server_url.clone();
+        match search_youtube_via_server(&server_url, &query).await {
+            Ok(results) => return Ok(results),
+            Err(err) => {
+                debug!("Server YouTube search unavailable ({err}), falling back to yt-dlp");
+            }
+        }
+
         let ev_status = self.event_tx.clone();
         let on_status: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |msg: String| {
             let _ = ev_status.send(AppEvent::MusicSearchStatus { message: Some(msg) });
@@ -741,12 +752,16 @@ impl MiroTalkController {
     pub async fn music_load(&self, url: String) -> Result<()> {
         extract_youtube_video_id(&url)?;
 
+        if let Ok(mut p) = self.pending_auth_url.lock() {
+            *p = None;
+        }
         let my_gen = self.music_load_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.music.set_loading("Loading track from YouTube...");
         self.emit(AppEvent::MusicState(self.music.snapshot()));
 
         let music = self.music.clone();
         let load_gen = self.music_load_gen.clone();
+        let pending_auth = self.pending_auth_url.clone();
         let ev_tx = self.event_tx.clone();
 
         tokio::spawn(async move {
@@ -766,14 +781,30 @@ impl MiroTalkController {
                     if load_gen.load(Ordering::SeqCst) != my_gen {
                         return;
                     }
+                    if let Ok(mut p) = pending_auth.lock() {
+                        *p = None;
+                    }
                     music.load_track_and_play(track);
                     let _ = ev_tx.send(AppEvent::MusicState(music.snapshot()));
                 }
-                Err(err) => {
+                Err(MusicLoadError::AuthRequired(msg)) => {
                     if load_gen.load(Ordering::SeqCst) != my_gen {
                         return;
                     }
-                    let msg = err.to_string();
+                    warn!("Music load requires YouTube sign-in: {msg}");
+                    if let Ok(mut p) = pending_auth.lock() {
+                        *p = Some(url);
+                    }
+                    music.set_auth_required(msg);
+                    let _ = ev_tx.send(AppEvent::MusicState(music.snapshot()));
+                }
+                Err(MusicLoadError::Other(msg)) => {
+                    if load_gen.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    if let Ok(mut p) = pending_auth.lock() {
+                        *p = None;
+                    }
                     warn!("Music load failed: {msg}");
                     music.set_error(msg);
                     let _ = ev_tx.send(AppEvent::MusicState(music.snapshot()));
@@ -782,6 +813,13 @@ impl MiroTalkController {
         });
 
         Ok(())
+    }
+
+    pub async fn retry_pending_music_load(&self) {
+        let pending = self.pending_auth_url.lock().ok().and_then(|mut p| p.take());
+        if let Some(url) = pending {
+            let _ = self.music_load(url).await;
+        }
     }
 
     pub fn music_set_playing(&self, playing: bool) {
@@ -811,6 +849,9 @@ impl MiroTalkController {
     }
 
     pub fn music_stop(&self) {
+        if let Ok(mut p) = self.pending_auth_url.lock() {
+            *p = None;
+        }
         self.music_load_gen.fetch_add(1, Ordering::SeqCst);
         self.music.stop();
         self.emit(AppEvent::MusicState(self.music.snapshot()));

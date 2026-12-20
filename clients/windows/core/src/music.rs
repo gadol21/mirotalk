@@ -8,11 +8,13 @@ use crate::audio::{MusicOpusDecoder, OPUS_SAMPLE_RATE, SincResampler};
 use anyhow::{Context, Result, anyhow};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, CODEC_TYPE_OPUS, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -160,7 +162,40 @@ pub struct MusicSnapshot {
     pub position_secs: f64,
     pub duration_secs: f64,
     pub volume: f32,
+    pub needs_auth: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct YoutubeAuthStatus {
+    pub has_cookies: bool,
+    pub signed_in: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NetscapeCookie {
+    pub domain: String,
+    pub path: String,
+    pub secure: bool,
+    pub expires: u64,
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum MusicLoadError {
+    AuthRequired(String),
+    Other(String),
+}
+
+impl fmt::Display for MusicLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AuthRequired(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for MusicLoadError {}
 
 #[derive(Debug, Clone)]
 enum MusicStatus {
@@ -169,6 +204,7 @@ enum MusicStatus {
     Playing,
     Paused,
     Error(String),
+    AuthRequired(String),
 }
 
 struct MusicInner {
@@ -215,6 +251,12 @@ impl MusicMixer {
     pub fn set_error(&self, msg: impl Into<String>) {
         if let Ok(mut g) = self.inner.lock() {
             g.status = MusicStatus::Error(msg.into());
+        }
+    }
+
+    pub fn set_auth_required(&self, msg: impl Into<String>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.status = MusicStatus::AuthRequired(msg.into());
         }
     }
 
@@ -307,15 +349,17 @@ impl MusicMixer {
                 position_secs: 0.0,
                 duration_secs: 0.0,
                 volume: 0.5,
+                needs_auth: false,
             };
         };
 
-        let (status, status_message) = match &g.status {
-            MusicStatus::Idle => ("idle".to_string(), None),
-            MusicStatus::Loading(m) => ("loading".to_string(), Some(m.clone())),
-            MusicStatus::Playing => ("playing".to_string(), None),
-            MusicStatus::Paused => ("paused".to_string(), None),
-            MusicStatus::Error(m) => ("error".to_string(), Some(m.clone())),
+        let (status, status_message, needs_auth) = match &g.status {
+            MusicStatus::Idle => ("idle".to_string(), None, false),
+            MusicStatus::Loading(m) => ("loading".to_string(), Some(m.clone()), false),
+            MusicStatus::Playing => ("playing".to_string(), None, false),
+            MusicStatus::Paused => ("paused".to_string(), None, false),
+            MusicStatus::Error(m) => ("error".to_string(), Some(m.clone()), false),
+            MusicStatus::AuthRequired(m) => ("error".to_string(), Some(m.clone()), true),
         };
 
         let (title, artist, duration_secs, position_secs) = match &g.track {
@@ -336,6 +380,7 @@ impl MusicMixer {
             position_secs,
             duration_secs,
             volume: g.volume,
+            needs_auth,
         }
     }
 
@@ -618,6 +663,171 @@ fn storage_root() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("MiroTalkMusic")
+}
+
+/// Location of the Netscape `cookies.txt` file exported from the built-in YouTube sign-in window.
+pub fn cookies_txt_path() -> PathBuf {
+    storage_root().join("cookies.txt")
+}
+
+const YOUTUBE_AUTH_COOKIE_NAMES: &[&str] = &[
+    "LOGIN_INFO",
+    "SID",
+    "SAPISID",
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "__Secure-1PAPISID",
+    "__Secure-3PAPISID",
+];
+
+pub fn parse_youtube_auth_status(cookies_txt: &str) -> YoutubeAuthStatus {
+    let mut has_cookies = false;
+    let mut signed_in = false;
+    for line in cookies_txt.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        has_cookies = true;
+        if let Some(name) = trimmed.split('\t').nth(5)
+            && YOUTUBE_AUTH_COOKIE_NAMES.contains(&name)
+        {
+            signed_in = true;
+        }
+    }
+    YoutubeAuthStatus {
+        has_cookies,
+        signed_in,
+    }
+}
+
+pub fn youtube_auth_status() -> YoutubeAuthStatus {
+    let Ok(raw) = fs::read_to_string(cookies_txt_path()) else {
+        return YoutubeAuthStatus {
+            has_cookies: false,
+            signed_in: false,
+        };
+    };
+    parse_youtube_auth_status(&raw)
+}
+
+pub fn has_saved_cookies() -> bool {
+    youtube_auth_status().has_cookies
+}
+
+pub fn clear_youtube_cookies() -> Result<()> {
+    let path = cookies_txt_path();
+    if path.exists() {
+        fs::remove_file(&path).context("Failed to remove cookies.txt")?;
+    }
+    Ok(())
+}
+
+const COOKIE_ROOT_DOMAINS: &[&str] = &["youtube.com", "google.com", "googlevideo.com", "ytimg.com"];
+
+pub fn is_youtube_cookie_domain(domain: &str) -> bool {
+    let bare = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    COOKIE_ROOT_DOMAINS
+        .iter()
+        .any(|root| bare == *root || bare.ends_with(&format!(".{root}")))
+}
+
+fn sanitize_cookie_field(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c != '\r' && *c != '\n' && *c != '\t')
+        .collect()
+}
+
+/// Format cookies into Netscape `cookies.txt` format for `yt-dlp --cookies`.
+/// Filters strictly to YouTube/Google domains, normalizes root domains to include subdomains,
+/// and deduplicates by `(domain, path, name)`.
+pub fn format_netscape_cookies(cookies: &[NetscapeCookie]) -> String {
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+
+    for c in cookies {
+        if !is_youtube_cookie_domain(&c.domain) {
+            continue;
+        }
+        let raw_dom = sanitize_cookie_field(&c.domain)
+            .trim()
+            .to_ascii_lowercase();
+        let bare = raw_dom.trim_start_matches('.');
+        if bare.is_empty() {
+            continue;
+        }
+
+        let is_root_or_dotted =
+            raw_dom.starts_with('.') || COOKIE_ROOT_DOMAINS.iter().any(|r| bare == *r);
+        let domain_col = if is_root_or_dotted {
+            format!(".{bare}")
+        } else {
+            bare.to_string()
+        };
+        let include_subdomains = if is_root_or_dotted { "TRUE" } else { "FALSE" };
+
+        let path_clean = {
+            let p = sanitize_cookie_field(&c.path);
+            if p.is_empty() { "/".to_string() } else { p }
+        };
+        let name_clean = sanitize_cookie_field(&c.name);
+        if name_clean.is_empty() {
+            continue;
+        }
+        let value_clean = sanitize_cookie_field(&c.value);
+
+        if !seen.insert((domain_col.clone(), path_clean.clone(), name_clean.clone())) {
+            continue;
+        }
+
+        let secure_col = if c.secure { "TRUE" } else { "FALSE" };
+        out.push_str(&format!(
+            "{domain_col}\t{include_subdomains}\t{path_clean}\t{secure_col}\t{}\t{name_clean}\t{value_clean}\n",
+            c.expires
+        ));
+    }
+
+    out
+}
+
+/// Write exported YouTube/Google cookies atomically to `cookies.txt` and return the saved count.
+pub fn save_cookies_txt(cookies: &[NetscapeCookie]) -> Result<usize> {
+    let content = format_netscape_cookies(cookies);
+    let count = content
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .count();
+
+    let dest = cookies_txt_path();
+    if count == 0 {
+        return Ok(0);
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).context("Failed to create MiroTalkMusic directory")?;
+    }
+    let tmp = dest.with_extension("txt.tmp");
+    fs::write(&tmp, content.as_bytes()).context("Failed to write temporary cookies file")?;
+    fs::rename(&tmp, &dest).context("Failed to install cookies.txt")?;
+    info!("Saved {count} YouTube/Google cookie(s) to {}", dest.display());
+    Ok(count)
+}
+
+/// Detect whether `yt-dlp` stderr indicates a YouTube bot verification or sign-in requirement.
+pub fn is_ytdlp_bot_or_auth_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "sign in to confirm",
+        "not a bot",
+        "use --cookies",
+        "cookies-from-browser",
+        "http error 403",
+        "403: forbidden",
+        "confirm your age",
+        "age-restricted",
+        "login_required",
+        "please sign in",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
 }
 
 fn find_in_path(exe_name: &str) -> Option<PathBuf> {
@@ -950,6 +1160,54 @@ pub fn parse_ytdlp_search_output(stdout: &str) -> Vec<MusicSearchResult> {
     results
 }
 
+#[derive(Deserialize)]
+struct ServerSearchResponse {
+    results: Vec<MusicSearchResult>,
+}
+
+/// Query the MiroTalk server's official YouTube Data API v3 proxy (`GET /api/v1/youtube/search`).
+pub async fn search_youtube_via_server(
+    server_url: &str,
+    query: &str,
+) -> Result<Vec<MusicSearchResult>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let base = server_url.trim().trim_end_matches('/');
+    let mut endpoint = Url::parse(&format!("{base}/api/v1/youtube/search"))
+        .context("Invalid server URL for YouTube search")?;
+    endpoint.query_pairs_mut().append_pair("q", trimmed);
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .user_agent("MiroTalkMusic/0.1")
+        .build()
+        .context("Failed to initialize HTTPS client for YouTube search")?;
+
+    let resp = client
+        .get(endpoint)
+        .send()
+        .await
+        .context("Server YouTube search request failed")?;
+
+    if !resp.status().is_success() {
+        return Err(anyhow!(
+            "Server YouTube search returned HTTP {}",
+            resp.status()
+        ));
+    }
+
+    let text = resp
+        .text()
+        .await
+        .context("Failed to read server YouTube search response")?;
+    let parsed: ServerSearchResponse = serde_json::from_str(&text)
+        .context("Invalid JSON from server YouTube search endpoint")?;
+    Ok(parsed.results)
+}
+
 /// Search YouTube via auto-bootstrapped `yt-dlp` without requiring any API key.
 pub async fn search_youtube(
     query: &str,
@@ -975,7 +1233,11 @@ pub async fn search_youtube(
     let joined_path = std::env::join_paths(path_entries).ok();
 
     let search_spec = format!("ytsearch8:{trimmed}");
+    let cookies_file = cookies_txt_path();
     let mut cmd = tokio::process::Command::new(&ytdlp_path);
+    if has_saved_cookies() {
+        cmd.arg("--cookies").arg(&cookies_file);
+    }
     cmd.args([
         "--flat-playlist",
         "--dump-json",
@@ -1007,15 +1269,16 @@ pub async fn search_youtube(
 pub async fn fetch_and_decode_youtube(
     url: &str,
     on_status: Arc<dyn Fn(String) + Send + Sync>,
-) -> Result<DecodedTrack> {
-    let video_id = extract_youtube_video_id(url)?;
+) -> std::result::Result<DecodedTrack, MusicLoadError> {
+    let video_id =
+        extract_youtube_video_id(url).map_err(|e| MusicLoadError::Other(e.to_string()))?;
     let root = storage_root();
     let bin_dir = root.join("bin");
     let cache_dir = root.join("cache");
 
     tokio::fs::create_dir_all(&cache_dir)
         .await
-        .context("Failed to create MiroTalkMusic/cache directory")?;
+        .map_err(|e| MusicLoadError::Other(format!("Failed to create MiroTalkMusic/cache directory: {e}")))?;
 
     let cache_dir_prune = cache_dir.clone();
     let _ = tokio::task::spawn_blocking(move || prune_cache_if_needed(&cache_dir_prune)).await;
@@ -1032,7 +1295,9 @@ pub async fn fetch_and_decode_youtube(
         info!("Using cached YouTube track {}", existing.display());
         existing
     } else {
-        let (ytdlp_path, deno_path) = ensure_yt_tools(&bin_dir, &on_status).await?;
+        let (ytdlp_path, deno_path) = ensure_yt_tools(&bin_dir, &on_status)
+            .await
+            .map_err(|e| MusicLoadError::Other(e.to_string()))?;
         on_status("Loading track from YouTube...".into());
 
         let mut path_entries: Vec<PathBuf> = vec![bin_dir.clone()];
@@ -1052,7 +1317,13 @@ pub async fn fetch_and_decode_youtube(
             .into_owned();
         let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
 
+        let cookies_file = cookies_txt_path();
+        let used_cookies = has_saved_cookies();
+
         let mut cmd = tokio::process::Command::new(&ytdlp_path);
+        if used_cookies {
+            cmd.arg("--cookies").arg(&cookies_file);
+        }
         cmd.args([
             "--no-playlist",
             "--no-part",
@@ -1075,22 +1346,35 @@ pub async fn fetch_and_decode_youtube(
         let output = cmd
             .output()
             .await
-            .context("Failed to start YouTube player (yt-dlp)")?;
+            .map_err(|e| MusicLoadError::Other(format!("Failed to start YouTube player (yt-dlp): {e}")))?;
 
         let (_, _, ext) = read_info_json(&info_path, &video_id);
         let downloaded = find_cached_audio_file(&cache_dir, &video_id, ext.as_deref());
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(anyhow!("{}", friendly_ytdlp_error(&stderr)));
+            if is_ytdlp_bot_or_auth_error(&stderr) {
+                let msg = if used_cookies {
+                    "Your YouTube sign-in expired. Click 'Sign in to YouTube', sign in, then close the window."
+                } else {
+                    "YouTube asked to verify you're not a bot. Click 'Sign in to YouTube', sign in, then close the window."
+                };
+                return Err(MusicLoadError::AuthRequired(msg.to_string()));
+            }
+            return Err(MusicLoadError::Other(friendly_ytdlp_error(&stderr)));
         }
 
         downloaded.ok_or_else(|| {
             let stdout = String::from_utf8_lossy(&output.stdout);
             if stdout.contains("does not pass filter") {
-                anyhow!("Only recorded tracks up to 30 minutes are supported (no live streams).")
+                MusicLoadError::Other(
+                    "Only recorded tracks up to 30 minutes are supported (no live streams)."
+                        .to_string(),
+                )
             } else {
-                anyhow!("Could not find downloaded audio file for this YouTube link.")
+                MusicLoadError::Other(
+                    "Could not find downloaded audio file for this YouTube link.".to_string(),
+                )
             }
         })?
     };
@@ -1103,7 +1387,8 @@ pub async fn fetch_and_decode_youtube(
         decode_audio_file_to_48k_stereo(&audio_path_decode)
     })
     .await
-    .map_err(|e| anyhow!("Audio decoding thread failed: {e}"))??;
+    .map_err(|e| MusicLoadError::Other(format!("Audio decoding thread failed: {e}")))?
+    .map_err(|e| MusicLoadError::Other(e.to_string()))?;
 
     let total_frames = pcm_48k_stereo.len() / 2;
     Ok(DecodedTrack {
@@ -1310,5 +1595,121 @@ mod tests {
         assert_eq!(parsed[1].id, "AbC_12-34xy");
         assert_eq!(parsed[1].artist.as_deref(), Some("Uploader B"));
         assert_eq!(parsed[1].duration_secs, Some(185.0));
+    }
+
+    #[test]
+    fn detects_ytdlp_bot_and_auth_errors() {
+        let auth_cases = [
+            "ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication.",
+            "HTTP Error 403: Forbidden",
+            "ERROR: Sign in to confirm your age",
+            "ERROR: login_required",
+            "Please sign in to view this video",
+        ];
+        for err in auth_cases {
+            assert!(is_ytdlp_bot_or_auth_error(err), "expected auth match: {err}");
+        }
+
+        let other_cases = [
+            "ERROR: Video unavailable",
+            "ERROR: Private video",
+            "network timeout",
+        ];
+        for err in other_cases {
+            assert!(
+                !is_ytdlp_bot_or_auth_error(err),
+                "did not expect auth match: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn formats_netscape_cookies_for_youtube_and_filters_unrelated_domains() {
+        let cookies = vec![
+            NetscapeCookie {
+                domain: "youtube.com".into(),
+                path: "/".into(),
+                secure: true,
+                expires: 1_900_000_000,
+                name: "SAPISID".into(),
+                value: "abc123\t\n".into(),
+            },
+            NetscapeCookie {
+                // duplicate after normalization -> skipped
+                domain: ".youtube.com".into(),
+                path: "/".into(),
+                secure: true,
+                expires: 1_900_000_000,
+                name: "SAPISID".into(),
+                value: "duplicate".into(),
+            },
+            NetscapeCookie {
+                domain: "accounts.google.com".into(),
+                path: "/".into(),
+                secure: true,
+                expires: 0,
+                name: "SID".into(),
+                value: "xyz".into(),
+            },
+            NetscapeCookie {
+                domain: "example.com".into(),
+                path: "/".into(),
+                secure: true,
+                expires: 0,
+                name: "IGNORE".into(),
+                value: "nope".into(),
+            },
+        ];
+
+        let text = format_netscape_cookies(&cookies);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "# Netscape HTTP Cookie File");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[1],
+            ".youtube.com\tTRUE\t/\tTRUE\t1900000000\tSAPISID\tabc123"
+        );
+        assert_eq!(lines[2], "accounts.google.com\tFALSE\t/\tTRUE\t0\tSID\txyz");
+    }
+
+    #[test]
+    fn mixer_sets_and_clears_needs_auth() {
+        let mixer = MusicMixer::new(0.5);
+        assert!(!mixer.snapshot().needs_auth);
+
+        mixer.set_auth_required("Verify on YouTube");
+        let snap = mixer.snapshot();
+        assert_eq!(snap.status, "error");
+        assert!(snap.needs_auth);
+        assert_eq!(snap.status_message.as_deref(), Some("Verify on YouTube"));
+
+        mixer.set_error("Normal error");
+        let snap = mixer.snapshot();
+        assert_eq!(snap.status, "error");
+        assert!(!snap.needs_auth);
+
+        mixer.set_auth_required("Verify again");
+        mixer.stop();
+        assert!(!mixer.snapshot().needs_auth);
+        assert_eq!(mixer.snapshot().status, "idle");
+    }
+
+    #[test]
+    fn parses_youtube_auth_status_from_netscape_cookies() {
+        let empty = parse_youtube_auth_status("# Netscape HTTP Cookie File\n");
+        assert!(!empty.has_cookies);
+        assert!(!empty.signed_in);
+
+        let anon = parse_youtube_auth_status(
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tVISITOR_INFO1_LIVE\tabc\n",
+        );
+        assert!(anon.has_cookies);
+        assert!(!anon.signed_in);
+
+        let authed = parse_youtube_auth_status(
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1900000000\tSAPISID\tabc123\n",
+        );
+        assert!(authed.has_cookies);
+        assert!(authed.signed_in);
     }
 }

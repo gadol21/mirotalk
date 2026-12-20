@@ -40,4 +40,16 @@ const createRoomTokenLimiter = rateLimit({
     keyGenerator: getClientIP,
 });
 
-module.exports = { loginLimiter, createRoomTokenLimiter };
+const youtubeSearchLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: config.youtubeSearch?.rateLimit || 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        error: 'rate_limited',
+        message: 'Too many YouTube searches. Please wait a moment.',
+    },
+    keyGenerator: getClientIP,
+});
+
+module.exports = { loginLimiter, createRoomTokenLimiter, youtubeSearchLimiter };

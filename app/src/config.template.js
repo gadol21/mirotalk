@@ -439,6 +439,16 @@ module.exports = {
     },
 
     // ==========================================
+    // YouTube Data API v3 Search (optional)
+    // ==========================================
+    // Used by the native Windows music client's search box (GET /api/v1/youtube/search?q=...).
+    // Keeps the API key on the server; if empty, clients fall back automatically to yt-dlp search.
+    youtubeSearch: {
+        apiKey: process.env.YOUTUBE_API_KEY || '',
+        rateLimit: parseInt(process.env.YOUTUBE_SEARCH_RATE_LIMIT) || 30,
+    },
+
+    // ==========================================
     // Whisper Speech-to-Text (server-side transcription)
     // ==========================================
     // Server-side audio transcription using an OpenAI-compatible Whisper

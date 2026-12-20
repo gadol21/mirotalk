@@ -84,7 +84,11 @@ cargo tauri build
 
 ## Built-in YouTube / YouTube Music Player
 
-Click the **Music note** button in the call toolbar and paste any `youtube.com` or `music.youtube.com` link (recorded tracks up to 30 minutes).
+Click the **Music note** button in the call toolbar and **search for a song by name** or paste any `youtube.com` / `music.youtube.com` link (recorded tracks up to 30 minutes).
+
+- **Fast official search (optional):** Set `YOUTUBE_API_KEY` on your MiroTalk server (`.env`) to serve instant searches from `GET /api/v1/youtube/search?q=...` (keeps the API key on the server, 10-minute cache). If unset or quota-limited, the client automatically falls back to local `yt-dlp` search.
+- **Sign in ahead of your lesson (recommended):** Open **Audio & Video Setup** (from the Lobby) or **Settings** (in a call) → **YouTube Backing Tracks** → **Sign in to YouTube**, sign in once, and close the popup. Cookies are saved locally to `%APPDATA%\MiroTalkMusic\cookies.txt` so you avoid mid-lesson bot checks.
+- **Automatic recovery on bot checks:** If YouTube still asks to confirm you're not a bot when loading a track, click **Sign in to YouTube** in the Music Bar, sign in, and close the window — the track retries automatically.
 
 - **Keeps WASAPI Exclusive Mode active:** Audio is decoded in Rust to 48 kHz stereo PCM and mixed directly into both your local headphone output (`0 ms` local delay) and the outgoing WebRTC audio sent to the student — even when your microphone is muted.
 - **Zero student setup or ads:** Students listen directly inside their regular browser call with no logins, subscriptions, or YouTube embeds.

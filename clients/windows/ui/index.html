@@ -106,16 +106,22 @@
           <form id="musicLoadForm" class="music-load-row">
             <input
               id="musicUrlInput"
-              type="url"
-              placeholder="Paste YouTube or YouTube Music link..."
+              type="search"
+              placeholder="Search a song or paste a YouTube link..."
               autocomplete="off"
-              aria-label="YouTube or YouTube Music link"
+              aria-label="Search YouTube or paste a link"
             />
-            <button id="btnMusicLoad" type="submit" class="btn-primary btn-sm">Play</button>
+            <button id="btnMusicLoad" type="submit" class="btn-primary btn-sm">Search</button>
             <button id="btnMusicCloseBar" type="button" class="icon-close music-close-btn" aria-label="Hide music panel">&times;</button>
           </form>
 
-          <p id="musicStatus" class="music-status" hidden></p>
+          <p id="musicSearchStatus" class="music-status" hidden></p>
+          <div id="musicSearchResults" class="music-search-results" role="listbox" aria-label="Search results" hidden></div>
+
+          <div id="musicStatusRow" class="music-status-row" hidden>
+            <p id="musicStatus" class="music-status"></p>
+            <button id="btnYoutubeSignIn" type="button" class="btn-secondary btn-xs" hidden>Sign in to YouTube</button>
+          </div>
 
           <div id="musicPlayerRow" class="music-player-row" hidden>
             <button
@@ -390,6 +396,20 @@
               <span>Webcam</span>
               <select id="cameraSelect"></select>
             </label>
+          </div>
+
+          <div class="settings-section">
+            <h2>YouTube Backing Tracks</h2>
+            <div class="yt-auth-row">
+              <div class="yt-auth-text">
+                <strong id="ytAuthStatusTitle">Not signed in</strong>
+                <small id="ytAuthStatusHint" class="field-hint">Sign in ahead of your lesson to avoid YouTube bot checks when loading tracks.</small>
+              </div>
+              <div class="yt-auth-actions">
+                <button type="button" id="btnSettingsYtSignIn" class="btn-secondary btn-xs">Sign in to YouTube</button>
+                <button type="button" id="btnSettingsYtSignOut" class="btn-secondary btn-xs" hidden>Sign out</button>
+              </div>
+            </div>
           </div>
 
           <div class="settings-footer">
