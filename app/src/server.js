@@ -106,7 +106,8 @@ const nodemailer = require('./lib/nodemailer');
 
 const packageJson = require('../../package.json');
 
-const { loginLimiter, createRoomTokenLimiter } = require('./middleware/rateLimiter');
+const { loginLimiter, createRoomTokenLimiter, youtubeSearchLimiter } = require('./middleware/rateLimiter');
+const { searchYouTubeApi } = require('./lib/youtubeSearch');
 const { isOidcConfiguredPresenter } = require('./oidcPresenter');
 const { parseHostUsers, isRoomAllowedForUser } = require('./hostUsers');
 
@@ -1522,6 +1523,46 @@ app.get(`${apiBasePath}/activeRooms`, (req, res) => {
         body: req.body,
         activeRooms: activeRooms,
     });
+});
+
+// YouTube Data API v3 search endpoint (optional; used by native Windows music client)
+app.get(`${apiBasePath}/youtube/search`, youtubeSearchLimiter, async (req, res) => {
+    const apiKey = (config.youtubeSearch?.apiKey || '').trim();
+    if (!apiKey) {
+        return res.status(503).json({
+            error: 'not_configured',
+            message: 'YouTube API search is not configured.',
+        });
+    }
+
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (!q || q.length > 120) {
+        return res.status(400).json({
+            error: 'invalid_query',
+            message: 'Search query must be 1–120 characters.',
+        });
+    }
+
+    try {
+        const results = await searchYouTubeApi(q, apiKey);
+        return res.json({ results });
+    } catch (err) {
+        const upstreamStatus = err?.response?.status;
+        log.warn('YouTube API search failed', {
+            status: upstreamStatus,
+            message: err?.message,
+        });
+        if (upstreamStatus === 403 || upstreamStatus === 429) {
+            return res.status(429).json({
+                error: 'quota_exceeded',
+                message: 'YouTube API quota reached.',
+            });
+        }
+        return res.status(502).json({
+            error: 'upstream_error',
+            message: 'YouTube search failed.',
+        });
+    }
 });
 
 // end of MiroTalk API v1

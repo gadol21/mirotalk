@@ -45,7 +45,11 @@ const els = {
   musicUrlInput: document.getElementById('musicUrlInput'),
   btnMusicLoad: document.getElementById('btnMusicLoad'),
   btnMusicCloseBar: document.getElementById('btnMusicCloseBar'),
+  musicSearchStatus: document.getElementById('musicSearchStatus'),
+  musicSearchResults: document.getElementById('musicSearchResults'),
+  musicStatusRow: document.getElementById('musicStatusRow'),
   musicStatus: document.getElementById('musicStatus'),
+  btnYoutubeSignIn: document.getElementById('btnYoutubeSignIn'),
   musicPlayerRow: document.getElementById('musicPlayerRow'),
   btnMusicPlayPause: document.getElementById('btnMusicPlayPause'),
   musicPlayIcon: document.getElementById('musicPlayIcon'),
@@ -78,6 +82,10 @@ const els = {
   volumeVal: document.getElementById('volumeVal'),
   jitterSlider: document.getElementById('jitterSlider'),
   jitterVal: document.getElementById('jitterVal'),
+  ytAuthStatusTitle: document.getElementById('ytAuthStatusTitle'),
+  ytAuthStatusHint: document.getElementById('ytAuthStatusHint'),
+  btnSettingsYtSignIn: document.getElementById('btnSettingsYtSignIn'),
+  btnSettingsYtSignOut: document.getElementById('btnSettingsYtSignOut'),
   refreshDevicesBtn: document.getElementById('refreshDevicesBtn'),
   toast: document.getElementById('toast'),
 };
@@ -109,9 +117,12 @@ let musicState = {
   position_secs: 0,
   duration_secs: 0,
   volume: 0.5,
+  needs_auth: false,
 };
 let isMusicSeeking = false;
 let musicVolTimer = null;
+let musicSearchReqId = 0;
+let isMusicSearching = false;
 
 function announce(msg) {
   els.liveStatus.textContent = msg;
@@ -203,6 +214,37 @@ function fillSelect(selectEl, items, selectedId, defaultLabel) {
   }
 }
 
+function renderYoutubeAuthStatus(status) {
+  const signedIn = !!status?.signed_in;
+  const hasCookies = !!status?.has_cookies;
+  els.ytAuthStatusTitle.classList.toggle('is-signed-in', signedIn);
+  if (signedIn) {
+    els.ytAuthStatusTitle.textContent = 'Signed in to YouTube';
+    els.ytAuthStatusHint.textContent = 'Saved cookies will be used automatically when loading backing tracks.';
+    els.btnSettingsYtSignIn.textContent = 'Sign in again';
+    els.btnSettingsYtSignOut.hidden = false;
+  } else if (hasCookies) {
+    els.ytAuthStatusTitle.textContent = 'YouTube session saved (not signed in)';
+    els.ytAuthStatusHint.textContent = 'Sign in with a Google account if YouTube asks to verify you are not a bot.';
+    els.btnSettingsYtSignIn.textContent = 'Sign in to YouTube';
+    els.btnSettingsYtSignOut.hidden = false;
+  } else {
+    els.ytAuthStatusTitle.textContent = 'Not signed in';
+    els.ytAuthStatusHint.textContent = 'Sign in ahead of your lesson to avoid YouTube bot checks when loading tracks.';
+    els.btnSettingsYtSignIn.textContent = 'Sign in to YouTube';
+    els.btnSettingsYtSignOut.hidden = true;
+  }
+}
+
+async function refreshYoutubeAuthStatus() {
+  try {
+    const status = await invoke('get_youtube_auth_status');
+    renderYoutubeAuthStatus(status);
+  } catch {
+    renderYoutubeAuthStatus({ signed_in: false, has_cookies: false });
+  }
+}
+
 async function refreshDevices() {
   try {
     const inv = await invoke('get_devices');
@@ -261,6 +303,78 @@ function formatTrackTime(secs) {
   return `${m}:${s}`;
 }
 
+function isYouTubeUrl(text) {
+  const s = (text || '').trim().toLowerCase();
+  return /^(https?:\/\/)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\//.test(s);
+}
+
+function setMusicSearchStatus(msg, isError = false) {
+  if (!msg) {
+    els.musicSearchStatus.hidden = true;
+    els.musicSearchStatus.textContent = '';
+    els.musicSearchStatus.classList.remove('is-error');
+    return;
+  }
+  els.musicSearchStatus.textContent = msg;
+  els.musicSearchStatus.classList.toggle('is-error', isError);
+  els.musicSearchStatus.hidden = false;
+}
+
+function clearMusicSearchResults() {
+  els.musicSearchResults.replaceChildren();
+  els.musicSearchResults.hidden = true;
+}
+
+function renderMusicSearchResults(items) {
+  els.musicSearchResults.replaceChildren();
+  if (!Array.isArray(items) || items.length === 0) {
+    els.musicSearchResults.hidden = true;
+    setMusicSearchStatus('No songs found. Try another search.');
+    return;
+  }
+  setMusicSearchStatus(null);
+  for (const item of items) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'music-result-item';
+    btn.setAttribute('role', 'option');
+
+    const textCol = document.createElement('span');
+    textCol.className = 'music-result-text';
+
+    const title = document.createElement('span');
+    title.className = 'music-result-title';
+    title.textContent = item.title;
+    textCol.appendChild(title);
+
+    if (item.artist) {
+      const artist = document.createElement('span');
+      artist.className = 'music-result-artist';
+      artist.textContent = item.artist;
+      textCol.appendChild(artist);
+    }
+
+    const dur = document.createElement('span');
+    dur.className = 'music-result-dur';
+    dur.textContent = item.duration_secs ? formatTrackTime(item.duration_secs) : '';
+
+    btn.append(textCol, dur);
+    btn.addEventListener('click', async () => {
+      musicSearchReqId += 1;
+      clearMusicSearchResults();
+      setMusicSearchStatus(null);
+      els.musicUrlInput.value = '';
+      try {
+        await invoke('music_load', { url: item.url });
+      } catch (err) {
+        renderMusicState({ status: 'error', status_message: String(err) });
+      }
+    });
+    els.musicSearchResults.appendChild(btn);
+  }
+  els.musicSearchResults.hidden = false;
+}
+
 function renderMusicState(ev) {
   musicState = { ...musicState, ...ev };
   const status = musicState.status || 'idle';
@@ -270,14 +384,16 @@ function renderMusicState(ev) {
   const isError = status === 'error';
 
   els.btnMusic.classList.toggle('is-playing', isPlaying);
-  els.btnMusicLoad.disabled = isLoading;
+  els.btnMusicLoad.disabled = isLoading || isMusicSearching;
 
   if (isLoading || isError) {
     els.musicStatus.textContent = musicState.status_message || (isLoading ? 'Loading...' : 'Could not load track.');
     els.musicStatus.classList.toggle('is-error', isError);
-    els.musicStatus.hidden = false;
+    els.btnYoutubeSignIn.hidden = !musicState.needs_auth;
+    els.musicStatusRow.hidden = false;
   } else {
-    els.musicStatus.hidden = true;
+    els.musicStatusRow.hidden = true;
+    els.btnYoutubeSignIn.hidden = true;
     els.musicStatus.classList.remove('is-error');
   }
 
@@ -286,9 +402,11 @@ function renderMusicState(ev) {
     const label = musicState.artist ? `${musicState.artist} — ${musicState.title}` : musicState.title;
     els.musicTrackTitle.textContent = label;
     els.musicTrackTitle.title = label;
-    els.musicPlayIcon.hidden = isPlaying;
-    els.musicPauseIcon.hidden = !isPlaying;
+    // SVGElement has no `.hidden` DOM property; toggle the `hidden` attribute directly.
+    els.musicPlayIcon.toggleAttribute('hidden', isPlaying);
+    els.musicPauseIcon.toggleAttribute('hidden', !isPlaying);
     els.btnMusicPlayPause.setAttribute('aria-label', isPlaying ? 'Pause track' : 'Play track');
+    els.btnMusicPlayPause.title = isPlaying ? 'Pause' : 'Play';
 
     const dur = Math.max(0, Number(musicState.duration_secs) || 0);
     els.musicSeekSlider.max = String(dur > 0 ? dur : 100);
@@ -312,6 +430,10 @@ function resetMusicBar() {
   els.btnMusic.setAttribute('aria-pressed', 'false');
   els.musicUrlInput.value = '';
   isMusicSeeking = false;
+  isMusicSearching = false;
+  musicSearchReqId += 1;
+  clearMusicSearchResults();
+  setMusicSearchStatus(null);
   renderMusicState({
     status: 'idle',
     status_message: null,
@@ -319,6 +441,7 @@ function resetMusicBar() {
     artist: null,
     position_secs: 0,
     duration_secs: 0,
+    needs_auth: false,
   });
 }
 
@@ -436,6 +559,21 @@ function handleBackendEvent(ev) {
       break;
     case 'musicState':
       renderMusicState(ev);
+      break;
+    case 'musicSearchStatus':
+      if (ev.message) {
+        setMusicSearchStatus(ev.message);
+      } else if (isMusicSearching) {
+        setMusicSearchStatus('Searching YouTube...');
+      }
+      break;
+    case 'youtubeAuthStatus':
+      renderYoutubeAuthStatus(ev);
+      if (ev.signed_in) {
+        showToast('Signed in to YouTube');
+      } else if (ev.has_cookies) {
+        showToast('YouTube cookies saved');
+      }
       break;
     case 'error':
       showToast(ev.message);
@@ -577,14 +715,49 @@ els.btnMusicCloseBar.addEventListener('click', () => {
   els.btnMusic.setAttribute('aria-pressed', 'false');
 });
 
+els.musicUrlInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !els.musicSearchResults.hidden) {
+    e.preventDefault();
+    clearMusicSearchResults();
+    setMusicSearchStatus(null);
+  }
+});
+
 els.musicLoadForm.addEventListener('submit', async (e) => {
   e.preventDefault();
-  const url = els.musicUrlInput.value.trim();
-  if (!url) return;
+  const value = els.musicUrlInput.value.trim();
+  if (!value) return;
+
+  if (isYouTubeUrl(value)) {
+    musicSearchReqId += 1;
+    clearMusicSearchResults();
+    setMusicSearchStatus(null);
+    try {
+      await invoke('music_load', { url: value });
+    } catch (err) {
+      renderMusicState({ status: 'error', status_message: String(err) });
+    }
+    return;
+  }
+
+  const reqId = ++musicSearchReqId;
+  isMusicSearching = true;
+  els.btnMusicLoad.disabled = true;
+  clearMusicSearchResults();
+  setMusicSearchStatus('Searching YouTube...');
   try {
-    await invoke('music_load', { url });
+    const results = await invoke('music_search', { query: value });
+    if (reqId !== musicSearchReqId) return;
+    renderMusicSearchResults(results);
   } catch (err) {
-    renderMusicState({ status: 'error', status_message: String(err) });
+    if (reqId !== musicSearchReqId) return;
+    clearMusicSearchResults();
+    setMusicSearchStatus(String(err), true);
+  } finally {
+    if (reqId === musicSearchReqId) {
+      isMusicSearching = false;
+      els.btnMusicLoad.disabled = musicState.status === 'loading';
+    }
   }
 });
 
@@ -641,6 +814,18 @@ els.musicVolumeSlider.addEventListener('input', () => {
   }, 60);
 });
 
+els.btnYoutubeSignIn.addEventListener('click', async () => {
+  try {
+    await invoke('open_youtube_signin');
+    els.musicStatus.textContent =
+      'Sign in to YouTube in the new window, then close it — your track will resume automatically.';
+    els.musicStatus.classList.remove('is-error');
+    els.musicStatusRow.hidden = false;
+  } catch (err) {
+    showToast(`Could not open YouTube sign-in: ${err}`);
+  }
+});
+
 els.btnMusicStop.addEventListener('click', async () => {
   els.musicUrlInput.value = '';
   try {
@@ -680,10 +865,29 @@ els.chatForm.addEventListener('submit', async (e) => {
 });
 
 async function openSettings() {
-  await refreshDevices();
+  await Promise.all([refreshDevices(), refreshYoutubeAuthStatus()]);
   hydrateForms();
   els.settingsDialog.showModal();
 }
+
+els.btnSettingsYtSignIn.addEventListener('click', async () => {
+  try {
+    await invoke('open_youtube_signin');
+    showToast('Sign in to YouTube, then close the popup window');
+  } catch (err) {
+    showToast(`Could not open YouTube sign-in: ${err}`);
+  }
+});
+
+els.btnSettingsYtSignOut.addEventListener('click', async () => {
+  try {
+    const status = await invoke('logout_youtube');
+    renderYoutubeAuthStatus(status);
+    showToast('Cleared saved YouTube sign-in');
+  } catch (err) {
+    showToast(`Failed to clear YouTube cookies: ${err}`);
+  }
+});
 
 els.btnSettings.addEventListener('click', openSettings);
 els.lobbySettingsBtn.addEventListener('click', openSettings);
@@ -738,6 +942,7 @@ async function init() {
   } catch {
     hydrateForms();
   }
+  refreshYoutubeAuthStatus();
 }
 
 init();

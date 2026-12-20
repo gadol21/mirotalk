@@ -379,10 +379,13 @@ body {
 }
 
 .video-grid {
+  position: relative;
+  z-index: 1;
   display: grid;
   gap: 14px;
   padding: 16px;
   min-height: 0;
+  overflow: hidden;
   grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
   align-content: center;
 }
@@ -395,7 +398,7 @@ body {
 .video-tile {
   position: relative;
   aspect-ratio: 16 / 9;
-  max-height: calc(100vh - 170px);
+  max-height: min(100%, calc(100vh - 170px));
   background: var(--ds-neutral-800);
   border-radius: var(--ds-radius-lg);
   border: 1px solid rgba(255, 255, 255, 0.08);
@@ -465,21 +468,30 @@ body {
 
 /* Floating Bottom Toolbar (Modern Web Guidance toolbar pattern) */
 .toolbar-dock {
+  position: relative;
+  z-index: 20;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 10px;
-  padding: 10px 16px 18px;
+  padding: 12px 16px 18px;
 }
 
-/* Compact YouTube / YouTube Music backing-track bar */
+/* Compact YouTube / YouTube Music backing-track bar (floats above video grid) */
 .music-bar {
+  position: absolute;
+  bottom: calc(100% - 2px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
   width: min(680px, calc(100vw - 32px));
+  max-height: calc(100vh - 140px);
   padding: 10px 12px;
   border-radius: var(--ds-radius-lg);
   background: rgba(29, 32, 38, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.62);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -491,7 +503,7 @@ body {
   gap: 8px;
 }
 
-.music-load-row input[type='url'] {
+.music-load-row input[type='search'] {
   flex: 1;
   min-width: 0;
   padding: 8px 10px;
@@ -503,6 +515,71 @@ body {
   font-size: 0.85rem;
 }
 
+.music-search-results {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 6px;
+}
+
+.music-result-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--ds-radius-md);
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--ds-neutral-100);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .music-result-item:hover {
+    background: rgba(70, 120, 249, 0.16);
+    border-color: rgba(70, 120, 249, 0.45);
+  }
+}
+
+.music-result-text {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.music-result-title {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--ds-neutral-100);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.music-result-artist {
+  font-size: 0.74rem;
+  color: var(--ds-neutral-300);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.music-result-dur {
+  font-family: var(--ds-font-mono);
+  font-size: 0.74rem;
+  color: var(--ds-neutral-300);
+  flex-shrink: 0;
+}
+
 .music-close-btn {
   width: 30px;
   height: 30px;
@@ -510,11 +587,60 @@ body {
   flex-shrink: 0;
 }
 
+.music-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
 .music-status {
   margin: 0;
   font-size: 0.8rem;
   color: var(--ds-neutral-300);
   padding: 2px 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.btn-xs {
+  flex: 0 0 auto;
+  padding: 5px 10px;
+  font-size: 0.78rem;
+}
+
+.yt-auth-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--ds-radius-md);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.yt-auth-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.yt-auth-text strong {
+  font-size: 0.88rem;
+  color: var(--ds-neutral-100);
+}
+
+.yt-auth-text strong.is-signed-in {
+  color: var(--ds-success);
+}
+
+.yt-auth-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .music-status.is-error {
