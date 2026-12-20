@@ -44,7 +44,27 @@ const AUDIO_EXTENSIONS: &[&str] = &["webm", "m4a", "opus", "ogg", "mp4", "mp3", 
 const YTDLP_WIN_ZIP_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip";
 const YTDLP_FAST_EXTRACTOR_ARGS: &str = "youtube:player_client=visionos;skip=hls,translated_subs";
+const YTDLP_AUTH_FALLBACK_EXTRACTOR_ARGS: &str =
+    "youtube:player_client=tv_samsung;skip=hls,translated_subs";
 const YTDLP_FALLBACK_EXTRACTOR_ARGS: &str = "youtube:skip=hls,translated_subs";
+
+/// Build the ordered `(pass_cookies, extractor_args)` attempt list for `yt-dlp` streaming.
+/// `visionos` does not support cookies, so it always runs anonymously first; signed-in fallback
+/// tries `tv_samsung` (single `deno` run, ~3.6 s on Premium) before `yt-dlp`'s defaults.
+pub(crate) fn build_ytdlp_stream_attempts(used_cookies: bool) -> Vec<(bool, &'static str)> {
+    if used_cookies {
+        vec![
+            (false, YTDLP_FAST_EXTRACTOR_ARGS),
+            (true, YTDLP_AUTH_FALLBACK_EXTRACTOR_ARGS),
+            (true, YTDLP_FALLBACK_EXTRACTOR_ARGS),
+        ]
+    } else {
+        vec![
+            (false, YTDLP_FAST_EXTRACTOR_ARGS),
+            (false, YTDLP_FALLBACK_EXTRACTOR_ARGS),
+        ]
+    }
+}
 const DENO_ZIP_URL: &str =
     "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
 
@@ -1932,13 +1952,12 @@ pub async fn start_streaming_youtube(
     let video_id_bg = video_id.clone();
 
     let stream_res = tokio::task::spawn_blocking(move || -> std::result::Result<(), MusicLoadError> {
-        let attempts = [YTDLP_FAST_EXTRACTOR_ARGS, YTDLP_FALLBACK_EXTRACTOR_ARGS];
+        let attempts = build_ytdlp_stream_attempts(used_cookies);
         let mut started: Option<_> = None;
 
-        for (attempt_idx, extractor_args) in attempts.iter().enumerate() {
-            let is_fast = attempt_idx == 0;
+        for (attempt_idx, &(pass_cookies, extractor_args)) in attempts.iter().enumerate() {
             let mut cmd = StdCommand::new(&ytdlp_path);
-            if used_cookies {
+            if pass_cookies {
                 cmd.arg("--cookies").arg(&cookies_file);
             }
             cmd.args([
@@ -2048,9 +2067,10 @@ pub async fn start_streaming_youtube(
                 return Ok(());
             }
             let filtered_out = status.is_some_and(|s| s.success()) && !meta_existed;
-            if is_fast && !is_terminal_ytdlp_error(&stderr, filtered_out) {
+            if attempt_idx + 1 < attempts.len() && !is_terminal_ytdlp_error(&stderr, filtered_out) {
                 info!(
-                    "Fast visionos attempt failed for {video_id_bg}, retrying with default YouTube client"
+                    "yt-dlp attempt {} failed for {video_id_bg}, retrying with fallback client",
+                    attempt_idx + 1
                 );
                 on_status_bg("Retrying YouTube connection...".into());
                 continue;
@@ -2626,5 +2646,27 @@ mod tests {
                 "expected retryable: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn builds_cookie_aware_ytdlp_attempt_order() {
+        let anon = build_ytdlp_stream_attempts(false);
+        assert_eq!(
+            anon,
+            vec![
+                (false, YTDLP_FAST_EXTRACTOR_ARGS),
+                (false, YTDLP_FALLBACK_EXTRACTOR_ARGS),
+            ]
+        );
+
+        let authed = build_ytdlp_stream_attempts(true);
+        assert_eq!(
+            authed,
+            vec![
+                (false, YTDLP_FAST_EXTRACTOR_ARGS),
+                (true, YTDLP_AUTH_FALLBACK_EXTRACTOR_ARGS),
+                (true, YTDLP_FALLBACK_EXTRACTOR_ARGS),
+            ]
+        );
     }
 }
