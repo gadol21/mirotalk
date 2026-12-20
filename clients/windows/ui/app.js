@@ -402,9 +402,11 @@ function renderMusicState(ev) {
     const label = musicState.artist ? `${musicState.artist} — ${musicState.title}` : musicState.title;
     els.musicTrackTitle.textContent = label;
     els.musicTrackTitle.title = label;
-    els.musicPlayIcon.hidden = isPlaying;
-    els.musicPauseIcon.hidden = !isPlaying;
+    // SVGElement has no `.hidden` DOM property; toggle the `hidden` attribute directly.
+    els.musicPlayIcon.toggleAttribute('hidden', isPlaying);
+    els.musicPauseIcon.toggleAttribute('hidden', !isPlaying);
     els.btnMusicPlayPause.setAttribute('aria-label', isPlaying ? 'Pause track' : 'Play track');
+    els.btnMusicPlayPause.title = isPlaying ? 'Pause' : 'Play';
 
     const dur = Math.max(0, Number(musicState.duration_secs) || 0);
     els.musicSeekSlider.max = String(dur > 0 ? dur : 100);
