@@ -198,6 +198,7 @@ impl H264RtpDepacketizer {
 pub struct VideoCaptureHandle {
     stop: Arc<AtomicBool>,
     keyframe_requested: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl VideoCaptureHandle {
@@ -213,6 +214,9 @@ impl VideoCaptureHandle {
 impl Drop for VideoCaptureHandle {
     fn drop(&mut self) {
         self.stop();
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -225,23 +229,111 @@ mod platform {
         ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType,
         Resolution,
     };
+    use std::ffi::c_void;
     use std::time::{Duration, Instant};
-    use tracing::{info, warn};
+    use tracing::{debug, info, warn};
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    /// RAII guard ensuring COM STA is initialized on the calling Media Foundation thread.
+    /// Needed because `nokhwa-bindings-windows` guards `CoInitializeEx` behind a process-wide
+    /// `INITIALIZED` flag, so subsequent worker threads skip COM init and fail with
+    /// `CO_E_NOTINITIALIZED` (`0x800401F0`).
+    pub(super) struct ComStaGuard {
+        should_uninit: bool,
+    }
+
+    impl ComStaGuard {
+        pub(super) fn enter() -> Self {
+            let hr = unsafe {
+                CoInitializeEx(
+                    std::ptr::null_mut(),
+                    COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                )
+            };
+            // S_OK (0) or S_FALSE (1) means we must balance with CoUninitialize().
+            let should_uninit = hr == 0 || hr == 1;
+            if hr < 0 {
+                debug!("CoInitializeEx(STA) returned HRESULT 0x{:08x}", hr as u32);
+            }
+            Self { should_uninit }
+        }
+    }
+
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    pub(super) fn parse_camera_index(camera_id: Option<&str>) -> CameraIndex {
+        match camera_id.map(str::trim).filter(|s| !s.is_empty()) {
+            None => CameraIndex::Index(0),
+            Some(s) => match s.parse::<u32>() {
+                Ok(n) => CameraIndex::Index(n),
+                Err(_) => CameraIndex::String(s.to_string()),
+            },
+        }
+    }
+
+    fn open_camera_with_fallback(index: CameraIndex) -> Result<Camera> {
+        let desired = CameraFormat::new(
+            Resolution::new(DEFAULT_VIDEO_WIDTH as u32, DEFAULT_VIDEO_HEIGHT as u32),
+            FrameFormat::MJPEG,
+            DEFAULT_VIDEO_FPS as u32,
+        );
+        let candidates = [
+            RequestedFormatType::Closest(desired),
+            RequestedFormatType::AbsoluteHighestFrameRate,
+            RequestedFormatType::None,
+        ];
+
+        let mut last_err = anyhow!("No supported camera format found");
+        for fmt_type in candidates {
+            let req = RequestedFormat::new::<RgbFormat>(fmt_type);
+            match Camera::new(index.clone(), req) {
+                Ok(mut cam) => match cam.open_stream() {
+                    Ok(()) => return Ok(cam),
+                    Err(err) => {
+                        debug!("camera.open_stream() failed for {fmt_type:?}: {err}");
+                        last_err = anyhow!("Failed to start camera stream: {err}");
+                    }
+                },
+                Err(err) => {
+                    debug!("Camera::new() failed for {fmt_type:?}: {err}");
+                    last_err = anyhow!("Failed to open Windows camera: {err}");
+                }
+            }
+        }
+        Err(last_err)
+    }
 
     pub fn list_cameras() -> Vec<CameraDeviceInfo> {
-        // Run MediaFoundation enumeration on a fresh thread so COM STA init is not blocked
-        // by an earlier WASAPI initialize_mta() call on the caller's thread.
-        std::thread::spawn(|| match nokhwa::query(ApiBackend::MediaFoundation) {
-            Ok(list) => list
-                .into_iter()
-                .map(|info| CameraDeviceInfo {
-                    id: info.index().to_string(),
-                    name: info.human_name(),
-                })
-                .collect(),
-            Err(err) => {
-                warn!("MediaFoundation camera enumeration failed: {err}");
-                Vec::new()
+        // Run MediaFoundation enumeration on a fresh COM STA thread so it never collides with
+        // an earlier WASAPI initialize_mta() call on the caller's thread.
+        std::thread::spawn(|| {
+            let _com = ComStaGuard::enter();
+            match nokhwa::query(ApiBackend::MediaFoundation) {
+                Ok(list) => list
+                    .into_iter()
+                    .map(|info| CameraDeviceInfo {
+                        id: info.index().to_string(),
+                        name: info.human_name(),
+                    })
+                    .collect(),
+                Err(err) => {
+                    warn!("MediaFoundation camera enumeration failed: {err}");
+                    Vec::new()
+                }
             }
         })
         .join()
@@ -258,45 +350,42 @@ mod platform {
         let keyframe_requested = Arc::new(AtomicBool::new(true));
         let stop_thread = stop.clone();
         let kf_thread = keyframe_requested.clone();
+        let index = parse_camera_index(camera_id.as_deref());
+        let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<()>>();
 
-        let index = camera_id
-            .as_deref()
-            .and_then(|s| s.parse::<u32>().ok())
-            .map(CameraIndex::Index)
-            .unwrap_or(CameraIndex::Index(0));
-
-        std::thread::Builder::new()
+        let join = std::thread::Builder::new()
             .name("msmf-camera".into())
             .spawn(move || {
-                let desired = CameraFormat::new(
-                    Resolution::new(DEFAULT_VIDEO_WIDTH as u32, DEFAULT_VIDEO_HEIGHT as u32),
-                    FrameFormat::MJPEG,
-                    DEFAULT_VIDEO_FPS as u32,
-                );
-                let req = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(desired));
-                let mut camera = match Camera::new(index, req) {
+                let _com = ComStaGuard::enter();
+
+                let mut camera = match open_camera_with_fallback(index) {
                     Ok(c) => c,
                     Err(err) => {
-                        warn!("Failed to open Windows camera: {err}");
+                        warn!("{err}");
+                        let _ = init_tx.send(Err(err));
                         return;
                     }
                 };
-                if let Err(err) = camera.open_stream() {
-                    warn!("Failed to start camera stream: {err}");
-                    return;
-                }
                 let res = camera.resolution();
                 info!(
                     "Windows Media Foundation camera opened at {}x{}",
                     res.width_x, res.height_y
                 );
 
-                let Ok(mut encoder) =
-                    H264VideoEncoder::new(DEFAULT_VIDEO_BITRATE_BPS, DEFAULT_VIDEO_FPS)
-                else {
-                    warn!("Failed to initialize OpenH264 encoder");
-                    return;
+                let mut encoder = match H264VideoEncoder::new(
+                    DEFAULT_VIDEO_BITRATE_BPS,
+                    DEFAULT_VIDEO_FPS,
+                ) {
+                    Ok(enc) => enc,
+                    Err(err) => {
+                        warn!("Failed to initialize OpenH264 encoder: {err}");
+                        let _ = camera.stop_stream();
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
                 };
+
+                let _ = init_tx.send(Ok(()));
 
                 let mut last_preview = Instant::now() - Duration::from_secs(1);
 
@@ -337,10 +426,21 @@ mod platform {
                 let _ = camera.stop_stream();
             })?;
 
-        Ok(VideoCaptureHandle {
-            stop,
-            keyframe_requested,
-        })
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(VideoCaptureHandle {
+                stop,
+                keyframe_requested,
+                join: Some(join),
+            }),
+            Ok(Err(err)) => {
+                let _ = join.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(anyhow!("Camera thread exited unexpectedly during init"))
+            }
+        }
     }
 }
 
@@ -364,6 +464,7 @@ mod platform {
         Ok(VideoCaptureHandle {
             stop: Arc::new(AtomicBool::new(false)),
             keyframe_requested: Arc::new(AtomicBool::new(false)),
+            join: None,
         })
     }
 }
@@ -427,5 +528,29 @@ mod tests {
         assert!(dep.push_packet(&[0x7C, 0x85, 0x11, 0x22], 93_000, false).is_none());
         let next = dep.push_packet(&[0x65, 0x99], 96_000, true).unwrap();
         assert_eq!(next, vec![0, 0, 0, 1, 0x65, 0x99]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn com_sta_guard_is_reentrant_and_camera_index_parses() {
+        use nokhwa::utils::CameraIndex;
+
+        assert_eq!(platform::parse_camera_index(None), CameraIndex::Index(0));
+        assert_eq!(platform::parse_camera_index(Some("")), CameraIndex::Index(0));
+        assert_eq!(
+            platform::parse_camera_index(Some("0")),
+            CameraIndex::Index(0)
+        );
+        assert_eq!(
+            platform::parse_camera_index(Some("2")),
+            CameraIndex::Index(2)
+        );
+        assert_eq!(
+            platform::parse_camera_index(Some("\\\\?\\usb#vid_046d")),
+            CameraIndex::String("\\\\?\\usb#vid_046d".to_string())
+        );
+
+        let _g1 = platform::ComStaGuard::enter();
+        let _g2 = platform::ComStaGuard::enter();
     }
 }

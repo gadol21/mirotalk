@@ -142,14 +142,17 @@ struct ActiveRoom {
     jitter: Arc<Mutex<AudioJitterBuffer>>,
     opus_tx: mpsc::UnboundedSender<Vec<u8>>,
     level_tx: mpsc::UnboundedSender<MicMeterReading>,
+    h264_tx: mpsc::UnboundedSender<Vec<u8>>,
+    preview_tx: mpsc::UnboundedSender<Vec<u8>>,
     audio_status: Arc<RwLock<(AudioStreamStatus, AudioStreamStatus)>>,
     mic_device_id: Option<String>,
     speaker_device_id: Option<String>,
+    camera_device_id: Option<String>,
     wasapi_exclusive: bool,
     stereo_opus: bool,
     capture_handle: Option<AudioCaptureHandle>,
     playback_handle: Option<AudioPlaybackHandle>,
-    _camera_handle: Option<VideoCaptureHandle>,
+    camera_handle: Option<VideoCaptureHandle>,
     stop_tasks: Arc<AtomicBool>,
 }
 
@@ -166,7 +169,9 @@ impl ActiveRoom {
         }
         let cap = self.capture_handle.take();
         let play = self.playback_handle.take();
+        let cam = self.camera_handle.take();
         let _ = tokio::task::spawn_blocking(move || {
+            drop(cam);
             drop(cap);
             drop(play);
         })
@@ -297,6 +302,32 @@ impl MiroTalkController {
                     self.music.sync_capture_to_playback();
                     room.wasapi_exclusive = next.wasapi_exclusive;
                     new_audio_status = Some(room.audio_status.read().await.clone());
+                }
+
+                if room.camera_device_id != next.camera_device_id {
+                    let old_cam = room.camera_handle.take();
+                    let cam_id = next.camera_device_id.clone();
+                    let cam_enabled = room.video_enabled.clone();
+                    let h264_tx = room.h264_tx.clone();
+                    let preview_tx = room.preview_tx.clone();
+
+                    let res = tokio::task::spawn_blocking(move || {
+                        drop(old_cam);
+                        start_camera_capture(cam_id, cam_enabled, h264_tx, preview_tx)
+                    })
+                    .await
+                    .map_err(|e| anyhow!("camera restart join error: {e}"))?;
+
+                    match res {
+                        Ok(handle) => {
+                            room.camera_handle = Some(handle);
+                        }
+                        Err(err) => {
+                            warn!("Camera hot-swap failed: {err}");
+                            errors.push(format!("Camera error: {err}"));
+                        }
+                    }
+                    room.camera_device_id = next.camera_device_id.clone();
                 }
             }
         }
@@ -444,15 +475,22 @@ impl MiroTalkController {
         // Start native Media Foundation camera capture + OpenH264 encoding.
         let (h264_tx, mut h264_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (preview_tx, mut preview_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let camera_handle = match start_camera_capture(
-            settings.camera_device_id.clone(),
-            video_enabled.clone(),
-            h264_tx,
-            preview_tx,
-        ) {
+        let cam_id_init = settings.camera_device_id.clone();
+        let cam_enabled_init = video_enabled.clone();
+        let h264_tx_init = h264_tx.clone();
+        let preview_tx_init = preview_tx.clone();
+        let camera_res = tokio::task::spawn_blocking(move || {
+            start_camera_capture(cam_id_init, cam_enabled_init, h264_tx_init, preview_tx_init)
+        })
+        .await
+        .map_err(|e| anyhow!("camera init join error: {e}"))?;
+        let camera_handle = match camera_res {
             Ok(h) => Some(h),
             Err(err) => {
                 warn!("Camera capture init failed: {err}");
+                self.emit(AppEvent::Error {
+                    message: format!("Camera error: {err}"),
+                });
                 None
             }
         };
@@ -706,14 +744,17 @@ impl MiroTalkController {
             jitter,
             opus_tx,
             level_tx,
+            h264_tx,
+            preview_tx,
             audio_status,
             mic_device_id: settings.mic_device_id,
             speaker_device_id: settings.speaker_device_id,
+            camera_device_id: settings.camera_device_id,
             wasapi_exclusive: settings.wasapi_exclusive,
             stereo_opus,
             capture_handle,
             playback_handle,
-            _camera_handle: camera_handle,
+            camera_handle,
             stop_tasks,
         });
 
@@ -879,15 +920,47 @@ impl MiroTalkController {
             s.video_enabled = enabled;
             let _ = s.save();
         }
-        if let Some(room) = self.active.read().await.as_ref() {
-            room.video_enabled.store(enabled, Ordering::Relaxed);
-            if enabled && let Some(cam) = room._camera_handle.as_ref() {
-                cam.request_keyframe();
+        let mut cam_err: Option<String> = None;
+        {
+            let mut active_guard = self.active.write().await;
+            if let Some(room) = active_guard.as_mut() {
+                room.video_enabled.store(enabled, Ordering::Relaxed);
+                if enabled {
+                    if let Some(cam) = room.camera_handle.as_ref() {
+                        cam.request_keyframe();
+                    } else {
+                        // Retry opening the camera if a previous open failed (e.g. another app held it).
+                        let cam_id = room.camera_device_id.clone();
+                        let cam_enabled = room.video_enabled.clone();
+                        let h264_tx = room.h264_tx.clone();
+                        let preview_tx = room.preview_tx.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            start_camera_capture(cam_id, cam_enabled, h264_tx, preview_tx)
+                        })
+                        .await
+                        {
+                            Ok(Ok(handle)) => {
+                                room.camera_handle = Some(handle);
+                            }
+                            Ok(Err(err)) => {
+                                warn!("Camera retry failed: {err}");
+                                cam_err = Some(format!("Camera error: {err}"));
+                            }
+                            Err(err) => {
+                                warn!("Camera retry join error: {err}");
+                                cam_err = Some(format!("Camera error: {err}"));
+                            }
+                        }
+                    }
+                }
+                let pid = room.peer_id.read().await.clone();
+                let _ = room
+                    .signaling
+                    .emit_peer_status(&room.room_id, &pid, &room.peer_name, "video", enabled);
             }
-            let pid = room.peer_id.read().await.clone();
-            let _ = room
-                .signaling
-                .emit_peer_status(&room.room_id, &pid, &room.peer_name, "video", enabled);
+        }
+        if let Some(message) = cam_err {
+            self.emit(AppEvent::Error { message });
         }
         Ok(())
     }
