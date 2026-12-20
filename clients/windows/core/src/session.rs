@@ -11,7 +11,7 @@ use crate::music::{
     extract_youtube_video_id, fetch_and_decode_youtube, search_youtube, search_youtube_via_server,
 };
 use crate::sdp::apply_music_opus_sdp_with_options;
-use crate::settings::ClientSettings;
+use crate::settings::{ClientSettings, SERVER_URL};
 use crate::signaling::{
     AddPeerEvent, IceCandidateEvent, SessionDescriptionEvent, SignalingClient, SignalingEvent,
 };
@@ -356,10 +356,10 @@ impl MiroTalkController {
 
         self.emit(AppEvent::ConnectionState {
             state: "connecting".into(),
-            detail: Some(format!("Connecting to {}...", settings.server_url)),
+            detail: Some(format!("Connecting to {SERVER_URL}...")),
         });
 
-        let (signaling, mut sig_rx) = SignalingClient::connect(&settings.server_url)
+        let (signaling, mut sig_rx) = SignalingClient::connect(SERVER_URL)
             .await
             .context("Failed to connect to MiroTalk signaling server")?;
 
@@ -773,8 +773,7 @@ impl MiroTalkController {
     }
 
     pub async fn music_search(&self, query: String) -> Result<Vec<MusicSearchResult>> {
-        let server_url = self.settings.read().await.server_url.clone();
-        match search_youtube_via_server(&server_url, &query).await {
+        match search_youtube_via_server(SERVER_URL, &query).await {
             Ok(results) => return Ok(results),
             Err(err) => {
                 debug!("Server YouTube search unavailable ({err}), falling back to yt-dlp");

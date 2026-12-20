@@ -1,5 +1,7 @@
 'use strict';
 
+const SERVER_URL = 'https://meet.nuritagami.com';
+
 const tauriCore = window.__TAURI__?.core;
 const tauriEvent = window.__TAURI__?.event;
 
@@ -13,7 +15,6 @@ const els = {
   lobbyView: document.getElementById('lobbyView'),
   roomView: document.getElementById('roomView'),
   joinForm: document.getElementById('joinForm'),
-  serverUrlInput: document.getElementById('serverUrlInput'),
   roomInput: document.getElementById('roomInput'),
   nameInput: document.getElementById('nameInput'),
   lobbyExclusiveToggle: document.getElementById('lobbyExclusiveToggle'),
@@ -91,7 +92,6 @@ const els = {
 };
 
 let settings = {
-  server_url: 'https://meet.nuritagami.com',
   room_id: '',
   peer_name: 'Teacher',
   mic_device_id: null,
@@ -274,7 +274,6 @@ function formatModeLabel(st) {
 }
 
 function hydrateForms() {
-  els.serverUrlInput.value = settings.server_url;
   els.roomInput.value = settings.room_id;
   els.nameInput.value = settings.peer_name;
   els.lobbyExclusiveToggle.checked = !!settings.wasapi_exclusive;
@@ -638,7 +637,6 @@ els.joinForm.addEventListener('submit', async (e) => {
   els.lobbyError.hidden = true;
   settings = {
     ...settings,
-    server_url: els.serverUrlInput.value.trim(),
     room_id: els.roomInput.value.trim(),
     peer_name: els.nameInput.value.trim() || 'Teacher',
     wasapi_exclusive: els.lobbyExclusiveToggle.checked,
@@ -689,8 +687,7 @@ els.btnCam.addEventListener('click', async () => {
 });
 
 els.btnCopyLink.addEventListener('click', async () => {
-  const base = settings.server_url.replace(/\/+$/, '');
-  const inviteUrl = `${base}/join/${encodeURIComponent(settings.room_id)}`;
+  const inviteUrl = `${SERVER_URL}/join/${encodeURIComponent(settings.room_id)}`;
   try {
     await navigator.clipboard.writeText(inviteUrl);
     showToast('Student invite link copied');
