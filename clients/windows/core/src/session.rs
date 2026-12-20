@@ -8,7 +8,7 @@ use crate::audio::{
 use crate::jitter::AudioJitterBuffer;
 use crate::music::{
     MusicLoadError, MusicMixer, MusicSearchResult, MusicSnapshot, YoutubeAuthStatus,
-    extract_youtube_video_id, fetch_and_decode_youtube, search_youtube, search_youtube_via_server,
+    extract_youtube_video_id, search_youtube, search_youtube_via_server, start_streaming_youtube,
 };
 use crate::sdp::apply_music_opus_sdp_with_options;
 use crate::settings::ClientSettings;
@@ -185,6 +185,7 @@ pub struct MiroTalkController {
     active: RwLock<Option<ActiveRoom>>,
     music: Arc<MusicMixer>,
     music_load_gen: Arc<AtomicU64>,
+    active_stream_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pending_auth_url: Arc<Mutex<Option<String>>>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
 }
@@ -198,6 +199,7 @@ impl MiroTalkController {
             active: RwLock::new(None),
             music,
             music_load_gen: Arc::new(AtomicU64::new(0)),
+            active_stream_cancel: Arc::new(Mutex::new(None)),
             pending_auth_url: Arc::new(Mutex::new(None)),
             event_tx,
         }
@@ -793,62 +795,103 @@ impl MiroTalkController {
     pub async fn music_load(&self, url: String) -> Result<()> {
         extract_youtube_video_id(&url)?;
 
+        // Cancel any in-flight stream immediately so yt-dlp exits cleanly.
+        if let Ok(mut prev) = self.active_stream_cancel.lock()
+            && let Some(old_cancel) = prev.take()
+        {
+            old_cancel.store(true, Ordering::SeqCst);
+        }
         if let Ok(mut p) = self.pending_auth_url.lock() {
             *p = None;
         }
         let my_gen = self.music_load_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        self.music.set_loading("Loading track from YouTube...");
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut slot) = self.active_stream_cancel.lock() {
+            *slot = Some(cancel.clone());
+        }
+        self.music.set_loading("Connecting to YouTube...");
         self.emit(AppEvent::MusicState(self.music.snapshot()));
 
         let music = self.music.clone();
         let load_gen = self.music_load_gen.clone();
         let pending_auth = self.pending_auth_url.clone();
         let ev_tx = self.event_tx.clone();
+        let cancel_slot = self.active_stream_cancel.clone();
 
         tokio::spawn(async move {
+            let was_ready = Arc::new(AtomicBool::new(false));
             let music_status = music.clone();
             let load_gen_status = load_gen.clone();
+            let was_ready_status = was_ready.clone();
             let ev_status = ev_tx.clone();
             let on_status: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |msg: String| {
-                if load_gen_status.load(Ordering::SeqCst) != my_gen {
+                if load_gen_status.load(Ordering::SeqCst) != my_gen
+                    || was_ready_status.load(Ordering::SeqCst)
+                {
                     return;
                 }
                 music_status.set_loading(msg);
                 let _ = ev_status.send(AppEvent::MusicState(music_status.snapshot()));
             });
 
-            match fetch_and_decode_youtube(&url, on_status).await {
-                Ok(track) => {
-                    if load_gen.load(Ordering::SeqCst) != my_gen {
-                        return;
-                    }
-                    if let Ok(mut p) = pending_auth.lock() {
-                        *p = None;
-                    }
-                    music.load_track_and_play(track);
+            let music_ready = music.clone();
+            let load_gen_ready = load_gen.clone();
+            let pending_ready = pending_auth.clone();
+            let was_ready_cb = was_ready.clone();
+            let ev_ready = ev_tx.clone();
+            let on_ready = Box::new(move |track| {
+                if load_gen_ready.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                was_ready_cb.store(true, Ordering::SeqCst);
+                if let Ok(mut p) = pending_ready.lock() {
+                    *p = None;
+                }
+                music_ready.load_track_and_play(track);
+                let _ = ev_ready.send(AppEvent::MusicState(music_ready.snapshot()));
+            });
+
+            let res = start_streaming_youtube(&url, cancel.clone(), on_status, on_ready).await;
+
+            if let Ok(mut slot) = cancel_slot.lock()
+                && slot
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &cancel))
+            {
+                *slot = None;
+            }
+
+            if load_gen.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+
+            match res {
+                Ok(()) => {
+                    // Emit final snapshot so duration_secs/buffered_secs snap to exact decoded length.
                     let _ = ev_tx.send(AppEvent::MusicState(music.snapshot()));
                 }
                 Err(MusicLoadError::AuthRequired(msg)) => {
-                    if load_gen.load(Ordering::SeqCst) != my_gen {
-                        return;
+                    if !was_ready.load(Ordering::SeqCst) {
+                        warn!("Music load requires YouTube sign-in: {msg}");
+                        if let Ok(mut p) = pending_auth.lock() {
+                            *p = Some(url);
+                        }
+                        music.set_auth_required(msg);
+                        let _ = ev_tx.send(AppEvent::MusicState(music.snapshot()));
                     }
-                    warn!("Music load requires YouTube sign-in: {msg}");
-                    if let Ok(mut p) = pending_auth.lock() {
-                        *p = Some(url);
-                    }
-                    music.set_auth_required(msg);
-                    let _ = ev_tx.send(AppEvent::MusicState(music.snapshot()));
                 }
                 Err(MusicLoadError::Other(msg)) => {
-                    if load_gen.load(Ordering::SeqCst) != my_gen {
-                        return;
+                    if !was_ready.load(Ordering::SeqCst) {
+                        if let Ok(mut p) = pending_auth.lock() {
+                            *p = None;
+                        }
+                        warn!("Music load failed: {msg}");
+                        music.set_error(msg);
+                        let _ = ev_tx.send(AppEvent::MusicState(music.snapshot()));
+                    } else {
+                        warn!("Music stream ended with error after playback started: {msg}");
+                        let _ = ev_tx.send(AppEvent::MusicState(music.snapshot()));
                     }
-                    if let Ok(mut p) = pending_auth.lock() {
-                        *p = None;
-                    }
-                    warn!("Music load failed: {msg}");
-                    music.set_error(msg);
-                    let _ = ev_tx.send(AppEvent::MusicState(music.snapshot()));
                 }
             }
         });
@@ -890,6 +933,11 @@ impl MiroTalkController {
     }
 
     pub fn music_stop(&self) {
+        if let Ok(mut prev) = self.active_stream_cancel.lock()
+            && let Some(old_cancel) = prev.take()
+        {
+            old_cancel.store(true, Ordering::SeqCst);
+        }
         if let Ok(mut p) = self.pending_auth_url.lock() {
             *p = None;
         }

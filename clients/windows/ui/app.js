@@ -116,6 +116,8 @@ let musicState = {
   artist: null,
   position_secs: 0,
   duration_secs: 0,
+  buffered_secs: 0,
+  buffering: false,
   volume: 0.5,
   needs_auth: false,
 };
@@ -382,12 +384,15 @@ function renderMusicState(ev) {
   const isPlaying = status === 'playing';
   const isLoading = status === 'loading';
   const isError = status === 'error';
+  const isBuffering = isPlaying && !!musicState.buffering;
 
   els.btnMusic.classList.toggle('is-playing', isPlaying);
   els.btnMusicLoad.disabled = isLoading || isMusicSearching;
 
-  if (isLoading || isError) {
-    els.musicStatus.textContent = musicState.status_message || (isLoading ? 'Loading...' : 'Could not load track.');
+  if (isLoading || isError || isBuffering) {
+    els.musicStatus.textContent = isBuffering
+      ? 'Buffering...'
+      : musicState.status_message || (isLoading ? 'Loading...' : 'Could not load track.');
     els.musicStatus.classList.toggle('is-error', isError);
     els.btnYoutubeSignIn.hidden = !musicState.needs_auth;
     els.musicStatusRow.hidden = false;
@@ -441,6 +446,8 @@ function resetMusicBar() {
     artist: null,
     position_secs: 0,
     duration_secs: 0,
+    buffered_secs: 0,
+    buffering: false,
     needs_auth: false,
   });
 }
