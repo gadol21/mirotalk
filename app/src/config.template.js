@@ -602,19 +602,19 @@ module.exports = {
             iconMaskable: process.env.PWA_ICON_MASKABLE_PATH || '/images/pwa/icon-maskable-512.png',
         },
         html: {
-            topSponsors: getEnvBoolean(process.env.SHOW_TOP_SPONSORS, true),
-            about: getEnvBoolean(process.env.SHOW_LANDING_ABOUT, true),
-            features: getEnvBoolean(process.env.SHOW_FEATURES, true),
-            faq: getEnvBoolean(process.env.SHOW_FAQ, true),
-            teams: getEnvBoolean(process.env.SHOW_TEAMS, true), // please keep me always true ;)
-            tryEasier: getEnvBoolean(process.env.SHOW_TRY_EASIER, true),
-            poweredBy: getEnvBoolean(process.env.SHOW_POWERED_BY, true),
-            sponsors: getEnvBoolean(process.env.SHOW_SPONSORS, true),
-            pastSponsors: getEnvBoolean(process.env.SHOW_PAST_SPONSORS, true),
-            advertisers: getEnvBoolean(process.env.SHOW_ADVERTISERS, true),
-            supportUs: getEnvBoolean(process.env.SHOW_SUPPORT_US, true),
-            footer: getEnvBoolean(process.env.SHOW_FOOTER, true),
-            version: getEnvBoolean(process.env.SHOW_VERSION, true), // show app version in landing footer
+            topSponsors: getEnvBoolean(process.env.SHOW_TOP_SPONSORS, false),
+            about: getEnvBoolean(process.env.SHOW_LANDING_ABOUT, false),
+            features: getEnvBoolean(process.env.SHOW_FEATURES, false),
+            faq: getEnvBoolean(process.env.SHOW_FAQ, false),
+            teams: getEnvBoolean(process.env.SHOW_TEAMS, false), // please keep me always true ;)
+            tryEasier: getEnvBoolean(process.env.SHOW_TRY_EASIER, false),
+            poweredBy: getEnvBoolean(process.env.SHOW_POWERED_BY, false),
+            sponsors: getEnvBoolean(process.env.SHOW_SPONSORS, false),
+            pastSponsors: getEnvBoolean(process.env.SHOW_PAST_SPONSORS, false),
+            advertisers: getEnvBoolean(process.env.SHOW_ADVERTISERS, false),
+            supportUs: getEnvBoolean(process.env.SHOW_SUPPORT_US, false),
+            footer: getEnvBoolean(process.env.SHOW_FOOTER, false),
+            version: getEnvBoolean(process.env.SHOW_VERSION, false), // show app version in landing footer
             appSwitcher: getEnvBoolean(process.env.SHOW_APP_SWITCHER), // MiroTalk apps switcher in landing nav (default hidden)
             snow: getEnvBoolean(process.env.SHOW_SNOW, true), // seasonal snow on the landing page in Dec/Jan (default on)
         },
