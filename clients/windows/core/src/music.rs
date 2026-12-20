@@ -41,7 +41,10 @@ const CAPTURE_DRIFT_GUARD_FRAMES: usize = 1920; // 40 ms @ 48 kHz
 const MAX_CACHE_BYTES: u64 = 500 * 1024 * 1024; // 500 MB
 const AUDIO_EXTENSIONS: &[&str] = &["webm", "m4a", "opus", "ogg", "mp4", "mp3", "wav", "flac"];
 
-const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+const YTDLP_WIN_ZIP_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip";
+const YTDLP_FAST_EXTRACTOR_ARGS: &str = "youtube:player_client=visionos;skip=hls,translated_subs";
+const YTDLP_FALLBACK_EXTRACTOR_ARGS: &str = "youtube:skip=hls,translated_subs";
 const DENO_ZIP_URL: &str =
     "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
 
@@ -1258,6 +1261,24 @@ pub fn is_ytdlp_bot_or_auth_error(stderr: &str) -> bool {
     PATTERNS.iter().any(|p| lower.contains(p))
 }
 
+/// Returns `true` for errors where retrying with the default `yt-dlp` YouTube client cannot help
+/// (e.g. private/removed/unavailable/copyright-blocked videos or match-filter rejections).
+pub(crate) fn is_terminal_ytdlp_error(stderr: &str, filtered_out: bool) -> bool {
+    if filtered_out {
+        return true;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    const TERMINAL_PATTERNS: &[&str] = &[
+        "private video",
+        "video unavailable",
+        "has been removed",
+        "copyright",
+        "blocked it",
+        "did not pass filter",
+    ];
+    TERMINAL_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
 fn find_in_path(exe_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -1314,6 +1335,37 @@ fn extract_deno_exe_from_zip(zip_path: &Path, dest_tmp: &Path) -> Result<()> {
     Err(anyhow!("deno.exe not found inside downloaded archive"))
 }
 
+fn extract_zip_to_dir(zip_path: &Path, dest_dir: &Path) -> Result<()> {
+    let file = File::open(zip_path).context("Failed to open archive")?;
+    let mut archive = zip::ZipArchive::new(file).context("Invalid zip archive")?;
+    fs::create_dir_all(dest_dir)
+        .with_context(|| format!("Failed to create {}", dest_dir.display()))?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).context("Failed to read zip entry")?;
+        let Some(rel_path) = entry.enclosed_name() else {
+            warn!("Skipping unsafe zip entry path: {}", entry.name());
+            continue;
+        };
+        let out_path = dest_dir.join(rel_path);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)
+                .with_context(|| format!("Failed to create {}", out_path.display()))?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("Failed to create {}", parent.display()))?;
+            }
+            let mut out = File::create(&out_path)
+                .with_context(|| format!("Failed to create {}", out_path.display()))?;
+            std::io::copy(&mut entry, &mut out)
+                .with_context(|| format!("Failed to extract {}", out_path.display()))?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
 async fn ensure_yt_tools(
     bin_dir: &Path,
     on_status: &Arc<dyn Fn(String) + Send + Sync>,
@@ -1334,30 +1386,107 @@ async fn ensure_yt_tools(
         "deno"
     };
 
-    let ytdlp_local = bin_dir.join(ytdlp_exe);
-    let ytdlp_path = if ytdlp_local.is_file() {
-        ytdlp_local
-    } else if let Some(found) = find_in_path(ytdlp_exe) {
-        found
-    } else {
+    let ytdlp_path = {
         #[cfg(not(target_os = "windows"))]
         {
-            return Err(anyhow!("yt-dlp not found in PATH."));
+            let ytdlp_local = bin_dir.join(ytdlp_exe);
+            if ytdlp_local.is_file() {
+                ytdlp_local
+            } else if let Some(found) = find_in_path(ytdlp_exe) {
+                found
+            } else {
+                return Err(anyhow!("yt-dlp not found in PATH."));
+            }
         }
         #[cfg(target_os = "windows")]
         {
-            on_status("Setting up YouTube player (one-time download)...".into());
-            let tmp = bin_dir.join("yt-dlp.exe.tmp");
-            let res = download_to_file(YTDLP_URL, &tmp).await;
-            if let Err(err) = res {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                return Err(err.context("Could not download YouTube player (yt-dlp)."));
+            let ytdlp_dir = bin_dir.join("yt-dlp");
+            let ytdlp_onedir_exe = ytdlp_dir.join("yt-dlp.exe");
+            let ytdlp_legacy = bin_dir.join("yt-dlp.exe");
+            if ytdlp_onedir_exe.is_file() {
+                ytdlp_onedir_exe
+            } else {
+                let status_msg = if ytdlp_legacy.is_file() {
+                    "Optimizing YouTube player (one-time upgrade)..."
+                } else {
+                    "Setting up YouTube player (one-time download)..."
+                };
+                on_status(status_msg.into());
+                let zip_tmp = bin_dir.join("yt-dlp-download.zip.tmp");
+                let dir_tmp = bin_dir.join("yt-dlp.tmp");
+                let dl_res = download_to_file(YTDLP_WIN_ZIP_URL, &zip_tmp).await;
+                let install_res: Result<PathBuf> = match dl_res {
+                    Err(err) => {
+                        let _ = tokio::fs::remove_file(&zip_tmp).await;
+                        Err(err.context("Could not download YouTube player (yt-dlp)."))
+                    }
+                    Ok(()) => {
+                        let zip_clone = zip_tmp.clone();
+                        let dir_clone = dir_tmp.clone();
+                        let unpack = tokio::task::spawn_blocking(move || -> Result<()> {
+                            if dir_clone.exists() {
+                                let _ = fs::remove_dir_all(&dir_clone);
+                            }
+                            extract_zip_to_dir(&zip_clone, &dir_clone)?;
+                            if !dir_clone.join("yt-dlp.exe").is_file() {
+                                return Err(anyhow!(
+                                    "yt-dlp.exe not found inside downloaded archive"
+                                ));
+                            }
+                            Ok(())
+                        })
+                        .await
+                        .map_err(|e| anyhow!("yt-dlp unpack join error: {e}"))
+                        .and_then(|r| r);
+                        let _ = tokio::fs::remove_file(&zip_tmp).await;
+
+                        match unpack {
+                            Err(err) => {
+                                let _ = tokio::fs::remove_dir_all(&dir_tmp).await;
+                                Err(err)
+                            }
+                            Ok(()) => {
+                                if ytdlp_dir.exists() {
+                                    let _ = tokio::fs::remove_dir_all(&ytdlp_dir).await;
+                                }
+                                match tokio::fs::rename(&dir_tmp, &ytdlp_dir).await {
+                                    Ok(()) => {
+                                        let _ = tokio::fs::remove_file(&ytdlp_legacy).await;
+                                        info!(
+                                            "Installed onedir yt-dlp to {}",
+                                            ytdlp_onedir_exe.display()
+                                        );
+                                        Ok(ytdlp_onedir_exe)
+                                    }
+                                    Err(err) => {
+                                        let _ = tokio::fs::remove_dir_all(&dir_tmp).await;
+                                        Err(anyhow!("Failed to install yt-dlp directory: {err}"))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+
+                match install_res {
+                    Ok(path) => path,
+                    Err(err) => {
+                        if ytdlp_legacy.is_file() {
+                            warn!(
+                                "yt-dlp onedir upgrade failed, falling back to legacy yt-dlp.exe: {err}"
+                            );
+                            ytdlp_legacy
+                        } else if let Some(found) = find_in_path(ytdlp_exe) {
+                            warn!(
+                                "yt-dlp onedir install failed, falling back to PATH yt-dlp.exe: {err}"
+                            );
+                            found
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
             }
-            tokio::fs::rename(&tmp, &ytdlp_local)
-                .await
-                .context("Failed to install yt-dlp.exe")?;
-            info!("Installed yt-dlp.exe to {}", ytdlp_local.display());
-            ytdlp_local
         }
     };
 
@@ -1803,87 +1932,105 @@ pub async fn start_streaming_youtube(
     let video_id_bg = video_id.clone();
 
     let stream_res = tokio::task::spawn_blocking(move || -> std::result::Result<(), MusicLoadError> {
-        let mut cmd = StdCommand::new(&ytdlp_path);
-        if used_cookies {
-            cmd.arg("--cookies").arg(&cookies_file);
-        }
-        cmd.args([
-            "--no-playlist",
-            "--no-part",
-            "--no-warnings",
-            "--match-filter",
-            "!is_live & duration <= 1800",
-            "-f",
-            "bestaudio[acodec=opus][ext=webm]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
-            "--no-simulate",
-            "--print-to-file",
-            "before_dl:%()j",
-            &meta_tmp_str,
-            "-o",
-            "-",
-            &watch_url,
-        ]);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        if let Some(jp) = joined_path {
-            cmd.env("PATH", jp);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt as _;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        let attempts = [YTDLP_FAST_EXTRACTOR_ARGS, YTDLP_FALLBACK_EXTRACTOR_ARGS];
+        let mut started: Option<_> = None;
 
-        let mut child = cmd.spawn().map_err(|e| {
-            MusicLoadError::Other(format!("Failed to start YouTube player (yt-dlp): {e}"))
-        })?;
-
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| MusicLoadError::Other("Failed to attach yt-dlp stdout pipe.".into()))?;
-        let stderr_pipe = child.stderr.take();
-
-        let stderr_thread = std::thread::spawn(move || {
-            let mut s = String::new();
-            if let Some(mut se) = stderr_pipe {
-                let _ = se.read_to_string(&mut s);
+        for (attempt_idx, extractor_args) in attempts.iter().enumerate() {
+            let is_fast = attempt_idx == 0;
+            let mut cmd = StdCommand::new(&ytdlp_path);
+            if used_cookies {
+                cmd.arg("--cookies").arg(&cookies_file);
             }
-            s
-        });
+            cmd.args([
+                "--no-playlist",
+                "--no-part",
+                "--no-warnings",
+                "--match-filter",
+                "!is_live & duration <= 1800",
+                "--extractor-args",
+                extractor_args,
+                "-f",
+                "bestaudio[acodec=opus][ext=webm]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
+                "--no-simulate",
+                "--print-to-file",
+                "before_dl:%()j",
+                &meta_tmp_str,
+                "-o",
+                "-",
+                &watch_url,
+            ]);
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            if let Some(ref jp) = joined_path {
+                cmd.env("PATH", jp);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt as _;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
 
-        let child_slot = Arc::new(Mutex::new(Some(child)));
-        let stop_watcher = Arc::new(AtomicBool::new(false));
-        let watcher_cancel = cancel_bg.clone();
-        let watcher_stop = stop_watcher.clone();
-        let watcher_child = child_slot.clone();
-        let watcher = std::thread::spawn(move || {
-            while !watcher_stop.load(Ordering::Relaxed) {
-                if watcher_cancel.load(Ordering::Relaxed) {
-                    if let Ok(mut guard) = watcher_child.lock()
-                        && let Some(c) = guard.as_mut()
-                    {
-                        let _ = c.kill();
-                    }
-                    break;
+            let mut child = cmd.spawn().map_err(|e| {
+                MusicLoadError::Other(format!("Failed to start YouTube player (yt-dlp): {e}"))
+            })?;
+
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| MusicLoadError::Other("Failed to attach yt-dlp stdout pipe.".into()))?;
+            let stderr_pipe = child.stderr.take();
+
+            let stderr_thread = std::thread::spawn(move || {
+                let mut s = String::new();
+                if let Some(mut se) = stderr_pipe {
+                    let _ = se.read_to_string(&mut s);
                 }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        });
+                s
+            });
 
-        // Wait for the first non-empty media chunk so we can inspect errors cleanly before starting decode.
-        let mut first_buf = vec![0u8; 16 * 1024];
-        let mut first_len = 0usize;
-        while first_len == 0 && !cancel_bg.load(Ordering::Relaxed) {
-            match stdout.read(&mut first_buf) {
-                Ok(0) => break,
-                Ok(n) => first_len = n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-        first_buf.truncate(first_len);
+            let child_slot = Arc::new(Mutex::new(Some(child)));
+            let stop_watcher = Arc::new(AtomicBool::new(false));
+            let watcher_cancel = cancel_bg.clone();
+            let watcher_stop = stop_watcher.clone();
+            let watcher_child = child_slot.clone();
+            let watcher = std::thread::spawn(move || {
+                while !watcher_stop.load(Ordering::Relaxed) {
+                    if watcher_cancel.load(Ordering::Relaxed) {
+                        if let Ok(mut guard) = watcher_child.lock()
+                            && let Some(c) = guard.as_mut()
+                        {
+                            let _ = c.kill();
+                        }
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
 
-        if first_buf.is_empty() {
+            // Wait for the first non-empty media chunk so we can inspect errors cleanly before starting decode.
+            let mut first_buf = vec![0u8; 16 * 1024];
+            let mut first_len = 0usize;
+            while first_len == 0 && !cancel_bg.load(Ordering::Relaxed) {
+                match stdout.read(&mut first_buf) {
+                    Ok(0) => break,
+                    Ok(n) => first_len = n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            first_buf.truncate(first_len);
+
+            if !first_buf.is_empty() {
+                started = Some((
+                    child_slot,
+                    stop_watcher,
+                    watcher,
+                    stderr_thread,
+                    stdout,
+                    first_buf,
+                ));
+                break;
+            }
+
             stop_watcher.store(true, Ordering::Relaxed);
             let _ = watcher.join();
             let status = child_slot
@@ -1892,11 +2039,21 @@ pub async fn start_streaming_youtube(
                 .and_then(|mut g| g.take())
                 .and_then(|mut c| c.wait().ok());
             let stderr = stderr_thread.join().unwrap_or_default();
+            // Capture meta_tmp existence before deleting it so match-filter rejections are detected.
+            let meta_existed = meta_tmp.is_file();
             let _ = fs::remove_file(&meta_tmp);
             let _ = fs::remove_file(&stream_tmp);
 
             if cancel_bg.load(Ordering::Relaxed) {
                 return Ok(());
+            }
+            let filtered_out = status.is_some_and(|s| s.success()) && !meta_existed;
+            if is_fast && !is_terminal_ytdlp_error(&stderr, filtered_out) {
+                info!(
+                    "Fast visionos attempt failed for {video_id_bg}, retrying with default YouTube client"
+                );
+                on_status_bg("Retrying YouTube connection...".into());
+                continue;
             }
             if is_ytdlp_bot_or_auth_error(&stderr) {
                 let msg = if used_cookies {
@@ -1906,7 +2063,7 @@ pub async fn start_streaming_youtube(
                 };
                 return Err(MusicLoadError::AuthRequired(msg.to_string()));
             }
-            if status.is_some_and(|s| s.success()) && !meta_tmp.exists() {
+            if filtered_out {
                 return Err(MusicLoadError::Other(
                     "Only recorded tracks up to 30 minutes are supported (no live streams)."
                         .to_string(),
@@ -1914,6 +2071,11 @@ pub async fn start_streaming_youtube(
             }
             return Err(MusicLoadError::Other(friendly_ytdlp_error(&stderr)));
         }
+
+        let Some((child_slot, stop_watcher, watcher, stderr_thread, stdout, first_buf)) = started
+        else {
+            return Ok(());
+        };
 
         let (title, artist, maybe_ext, est_dur) = read_info_json(&meta_tmp, &video_id_bg);
         let ext = maybe_ext.unwrap_or_else(|| "webm".to_string());
@@ -2405,5 +2567,64 @@ mod tests {
         assert_eq!(done_snap.status, "paused");
         assert!((done_snap.duration_secs - 1.0).abs() < 1e-3);
         assert!((done_snap.position_secs - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn extracts_zip_to_dir_and_skips_unsafe_paths() {
+        let base = std::env::temp_dir().join(format!("mirotalk-zip-{}", Uuid::new_v4()));
+        let dest = base.join("out");
+        let zip_path = base.join("test.zip");
+        fs::create_dir_all(&base).unwrap();
+
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("yt-dlp.exe", opts).unwrap();
+            zw.write_all(b"exe-bytes").unwrap();
+            zw.start_file("_internal/dep.dll", opts).unwrap();
+            zw.write_all(b"dll-bytes").unwrap();
+            zw.start_file("../escape.txt", opts).unwrap();
+            zw.write_all(b"nope").unwrap();
+            zw.finish().unwrap();
+        }
+
+        extract_zip_to_dir(&zip_path, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("yt-dlp.exe")).unwrap(), b"exe-bytes");
+        assert_eq!(
+            fs::read(dest.join("_internal").join("dep.dll")).unwrap(),
+            b"dll-bytes"
+        );
+        assert!(!base.join("escape.txt").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn classifies_terminal_vs_retryable_ytdlp_errors() {
+        assert!(is_terminal_ytdlp_error("", true));
+        for msg in [
+            "ERROR: Private video",
+            "ERROR: Video unavailable",
+            "ERROR: This video has been removed by the uploader",
+            "ERROR: Blocked it on copyright grounds",
+            "ERROR: Video did not pass filter",
+        ] {
+            assert!(is_terminal_ytdlp_error(msg, false), "expected terminal: {msg}");
+        }
+
+        for msg in [
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden",
+            "ERROR: [youtube] abc: Requested format is not available",
+            "ERROR: [youtube] abc: Sign in to confirm you're not a bot",
+            "ERROR: Sign in to confirm your age",
+            "ERROR: login_required",
+            "WARNING: Only images are available for download",
+        ] {
+            assert!(
+                !is_terminal_ytdlp_error(msg, false),
+                "expected retryable: {msg}"
+            );
+        }
     }
 }
