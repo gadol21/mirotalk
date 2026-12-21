@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-pub const DEFAULT_SERVER_URL: &str = "https://meet.nuritagami.com";
+pub const SERVER_URL: &str = "https://meet.nuritagami.com";
 
 /// How channels from a mono or multi-channel audio interface are mapped into Opus.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -33,7 +33,6 @@ impl InputChannelMode {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ClientSettings {
-    pub server_url: String,
     pub room_id: String,
     pub peer_name: String,
     pub mic_device_id: Option<String>,
@@ -59,7 +58,6 @@ pub struct ClientSettings {
 impl Default for ClientSettings {
     fn default() -> Self {
         Self {
-            server_url: DEFAULT_SERVER_URL.to_string(),
             room_id: String::new(),
             peer_name: "Teacher".to_string(),
             mic_device_id: None,
@@ -123,10 +121,6 @@ impl ClientSettings {
             self.mic_gain_db = 0.0;
         }
         self.mic_gain_db = self.mic_gain_db.clamp(-12.0, 24.0);
-        self.server_url = self.server_url.trim().trim_end_matches('/').to_string();
-        if self.server_url.is_empty() {
-            self.server_url = DEFAULT_SERVER_URL.to_string();
-        }
     }
 }
 
@@ -140,7 +134,6 @@ mod tests {
         let path = dir.join("settings.json");
 
         let settings = ClientSettings {
-            server_url: "https://meet.nuritagami.com/".into(),
             room_id: "vocal-lesson-1".into(),
             peer_name: "Nurit".into(),
             jitter_buffer_ms: 2, // should clamp up to 10
@@ -152,14 +145,25 @@ mod tests {
         };
         settings.save_to(&path).unwrap();
 
+        let saved_json = fs::read_to_string(&path).unwrap();
+        assert!(!saved_json.contains("server_url"));
+
         let loaded = ClientSettings::load_from(&path).unwrap();
-        assert_eq!(loaded.server_url, "https://meet.nuritagami.com");
         assert_eq!(loaded.room_id, "vocal-lesson-1");
         assert_eq!(loaded.jitter_buffer_ms, 10);
         assert_eq!(loaded.output_volume, 1.5);
         assert_eq!(loaded.mic_gain_db, 24.0);
         assert_eq!(loaded.input_channel_mode, InputChannelMode::Channel1);
         assert!(loaded.wasapi_exclusive);
+
+        // Legacy settings.json files with a server_url field should load cleanly and ignore it.
+        fs::write(
+            &path,
+            r#"{"server_url":"https://other.example.com","room_id":"lesson-2"}"#,
+        )
+        .unwrap();
+        let legacy = ClientSettings::load_from(&path).unwrap();
+        assert_eq!(legacy.room_id, "lesson-2");
 
         let _ = fs::remove_dir_all(dir);
     }
