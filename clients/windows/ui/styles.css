@@ -385,32 +385,45 @@ body {
   gap: 14px;
   padding: 16px;
   min-height: 0;
-  overflow: hidden;
-  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
-  align-content: center;
+  overflow: clip;
+  grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr));
+  grid-auto-rows: minmax(0, 1fr);
 }
 
 .video-grid.single {
-  grid-template-columns: minmax(360px, 860px);
+  grid-template-columns: minmax(0, 860px);
+  grid-template-rows: minmax(0, 1fr);
   justify-content: center;
+  place-items: center;
 }
 
 .video-tile {
   position: relative;
-  aspect-ratio: 16 / 9;
-  max-height: min(100%, calc(100vh - 170px));
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
   background: var(--ds-neutral-800);
   border-radius: var(--ds-radius-lg);
   border: 1px solid rgba(255, 255, 255, 0.08);
-  overflow: hidden;
+  overflow: clip;
   display: grid;
   place-items: center;
 }
 
+.video-grid.single .video-tile {
+  height: auto;
+  max-height: 100%;
+  aspect-ratio: 16 / 9;
+}
+
 .video-frame {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
+  object-position: center;
   display: block;
 }
 
@@ -445,6 +458,7 @@ body {
 
 .tile-footer {
   position: absolute;
+  z-index: 2;
   left: 12px;
   bottom: 12px;
   display: flex;
