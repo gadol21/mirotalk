@@ -504,6 +504,49 @@ mod tests {
     }
 
     #[test]
+    fn openh264_preserves_portrait_dimensions_and_bottom_rows() {
+        for (w, h) in [(360usize, 640usize), (480usize, 640usize)] {
+            let mut enc = H264VideoEncoder::new(600_000, 30.0).unwrap();
+            let mut dec = H264VideoDecoder::new().unwrap();
+
+            // Top half red, bottom half blue to ensure bottom rows survive decode + JPEG encode.
+            let mut rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                let (r, g, b) = if y < h / 2 {
+                    (220, 40, 40)
+                } else {
+                    (40, 80, 220)
+                };
+                for x in 0..w {
+                    let idx = (y * w + x) * 3;
+                    rgb[idx] = r;
+                    rgb[idx + 1] = g;
+                    rgb[idx + 2] = b;
+                }
+            }
+
+            let annex_b = enc.encode_rgb(&rgb, w, h).unwrap();
+            let (dw, dh, decoded_rgb) = dec.decode_to_rgb(&annex_b).unwrap().unwrap();
+            assert_eq!((dw, dh), (w, h));
+
+            let jpeg = rgb_to_jpeg(&decoded_rgb, dw as u32, dh as u32, 80).unwrap();
+            let decoded_img = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+            assert_eq!(decoded_img.dimensions(), (w as u32, h as u32));
+
+            let top_px = decoded_img.get_pixel((w / 2) as u32, (h / 4) as u32);
+            let bot_px = decoded_img.get_pixel((w / 2) as u32, (3 * h / 4) as u32);
+            assert!(
+                top_px[0] > top_px[2],
+                "top half should remain red: {top_px:?}"
+            );
+            assert!(
+                bot_px[2] > bot_px[0],
+                "bottom half should remain blue: {bot_px:?}"
+            );
+        }
+    }
+
+    #[test]
     fn depacketizes_single_stap_a_and_fu_a_rtp() {
         let mut dep = H264RtpDepacketizer::new();
 
