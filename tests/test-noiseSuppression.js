@@ -767,13 +767,32 @@ describe('RNNoise client lifecycle', () => {
         assert.equal(context.lsSettings.mic_noise_suppression, true);
     });
 
-    it('disables browser audio processing for low-latency music lessons', () => {
+    it('restores default browser audio constraints with mobile ideal flags', () => {
         Object.assign(context, { isMobileDevice: false, isMobileSafari: false });
         loadFunction('getAudioConstraints');
-        const { audio } = context.getAudioConstraints('microphone');
-        assert.equal(audio.echoCancellation, false);
+        context.lsSettings.mic_noise_suppression = true;
+        let { audio } = context.getAudioConstraints('microphone');
+        assert.equal(audio.echoCancellation, true);
+        assert.equal(audio.autoGainControl, true);
         assert.equal(audio.noiseSuppression, false);
-        assert.equal(audio.autoGainControl, false);
+        assert.equal(audio.sampleRate, undefined);
+        assert.equal(audio.latency, undefined);
+
+        context.lsSettings.mic_noise_suppression = false;
+        assert.equal(context.getAudioConstraints('microphone').audio.noiseSuppression, true);
+
+        context.lsSettings.mic_noise_suppression = true;
+        context.isRNNoiseSupported = false;
+        assert.equal(context.getAudioConstraints('microphone').audio.noiseSuppression, true);
+
+        context.isRNNoiseSupported = true;
+        context.buttons.settings.customNoiseSuppression = false;
+        assert.equal(context.getAudioConstraints('microphone').audio.noiseSuppression, true);
+
+        context.isMobileDevice = true;
+        ({ audio } = context.getAudioConstraints('microphone'));
+        assert.equal(audio.echoCancellation.ideal, true);
+        assert.equal(audio.autoGainControl.ideal, true);
     });
 
     async function startPipeline() {
@@ -949,7 +968,7 @@ describe('RNNoise client lifecycle', () => {
         assert.equal(rawStream.getAudioTracks()[0], rawTrack);
     });
 
-    it('defaults to raw mic and toggles browser-native noise suppression on opt-in without RNNoise', async () => {
+    it('toggles browser-native noise suppression when custom RNNoise is disabled while keeping AEC and AGC on', async () => {
         Object.assign(context, { isMobileDevice: false, isMobileSafari: false });
         loadFunction('hasLocalMicrophone');
         loadFunction('getAudioConstraints');
@@ -967,8 +986,8 @@ describe('RNNoise client lifecycle', () => {
         assert.equal(context.lsSettings.mic_noise_suppression, true);
         assert.equal(context.switchNoiseSuppression.checked, true);
         assert.equal(context.getAudioConstraints('microphone').audio.noiseSuppression, true);
-        assert.equal(context.getAudioConstraints('microphone').audio.echoCancellation, false);
-        assert.equal(context.getAudioConstraints('microphone').audio.autoGainControl, false);
+        assert.equal(context.getAudioConstraints('microphone').audio.echoCancellation, true);
+        assert.equal(context.getAudioConstraints('microphone').audio.autoGainControl, true);
 
         assert.equal(await context.applyNoiseSuppression(false), false);
         assert.equal(nativeSuppression, false);
@@ -1003,8 +1022,8 @@ describe('RNNoise client lifecycle', () => {
         sinon.assert.calledOnce(context.toastMessage);
     });
 
-    it('defaults echoCancellation to false and toggles browser-native echo cancellation independently', async () => {
-        let nativeEcho = false;
+    it('defaults echoCancellation to true and toggles browser-native echo cancellation independently', async () => {
+        let nativeEcho = true;
         rawTrack.getSettings = () => ({ noiseSuppression: nativeSuppression, echoCancellation: nativeEcho });
         rawTrack.applyConstraints = sinon.stub().callsFake(async (constraints) => {
             if ('echoCancellation' in constraints) nativeEcho = constraints.echoCancellation;
@@ -1013,6 +1032,46 @@ describe('RNNoise client lifecycle', () => {
         Object.assign(context, {
             isMobileDevice: false,
             isMobileSafari: false,
+            echoCancellationRequest: 0,
+            switchEchoCancellation: { checked: true },
+        });
+        loadFunction('hasLocalMicrophone');
+        loadFunction('getAudioConstraints');
+        loadFunction('setMicrophoneEchoCancellation');
+        loadFunction('recaptureMicrophoneEchoCancellation');
+        loadFunction('applyEchoCancellation');
+        loadFunction('syncEchoCancellationUI');
+        context.buttons.settings.customNoiseSuppression = false;
+        context.lsSettings.mic_noise_suppression = false;
+        context.lsSettings.mic_echo_cancellation = true;
+
+        assert.equal(context.getAudioConstraints('microphone').audio.echoCancellation, true);
+
+        assert.equal(await context.applyEchoCancellation(false), false);
+        assert.equal(nativeEcho, false);
+        assert.equal(nativeSuppression, false);
+        assert.equal(context.lsSettings.mic_echo_cancellation, false);
+        assert.equal(context.switchEchoCancellation.checked, false);
+        assert.equal(context.getAudioConstraints('microphone').audio.echoCancellation, false);
+        assert.equal(context.getAudioConstraints('microphone').audio.noiseSuppression, false);
+        assert.equal(context.getAudioConstraints('microphone').audio.autoGainControl, true);
+
+        assert.equal(await context.applyEchoCancellation(true), true);
+        assert.equal(nativeEcho, true);
+        assert.equal(context.lsSettings.mic_echo_cancellation, true);
+        assert.equal(context.switchEchoCancellation.checked, true);
+    });
+
+    it('re-captures the mic instead of live applyConstraints when toggling echo cancellation on iOS', async () => {
+        rawTrack.getSettings = () => ({ echoCancellation: false, deviceId: 'microphone' });
+        rawTrack.applyConstraints = sinon.stub().resolves();
+        rawTrack.stop = sinon.spy(() => {
+            rawTrack.readyState = 'ended';
+        });
+        Object.assign(context, {
+            isIOSDevice: true,
+            isMobileDevice: true,
+            isMobileSafari: true,
             echoCancellationRequest: 0,
             switchEchoCancellation: { checked: false },
         });
@@ -1023,24 +1082,26 @@ describe('RNNoise client lifecycle', () => {
         loadFunction('applyEchoCancellation');
         loadFunction('syncEchoCancellationUI');
         context.buttons.settings.customNoiseSuppression = false;
-        context.lsSettings.mic_noise_suppression = false;
         context.lsSettings.mic_echo_cancellation = false;
-
-        assert.equal(context.getAudioConstraints('microphone').audio.echoCancellation, false);
+        const newTrack = {
+            enabled: true,
+            readyState: 'live',
+            kind: 'audio',
+            getConstraints: () => ({}),
+            getSettings: () => ({ echoCancellation: true, deviceId: 'microphone' }),
+            applyConstraints: sinon.stub().resolves(),
+            stop: sinon.spy(),
+        };
+        context.navigator.mediaDevices.getUserMedia.resolves(stream(newTrack));
 
         assert.equal(await context.applyEchoCancellation(true), true);
-        assert.equal(nativeEcho, true);
-        assert.equal(nativeSuppression, false);
-        assert.equal(context.lsSettings.mic_echo_cancellation, true);
-        assert.equal(context.switchEchoCancellation.checked, true);
-        assert.equal(context.getAudioConstraints('microphone').audio.echoCancellation, true);
-        assert.equal(context.getAudioConstraints('microphone').audio.noiseSuppression, false);
-        assert.equal(context.getAudioConstraints('microphone').audio.autoGainControl, false);
-
-        assert.equal(await context.applyEchoCancellation(false), false);
-        assert.equal(nativeEcho, false);
-        assert.equal(context.lsSettings.mic_echo_cancellation, false);
-        assert.equal(context.switchEchoCancellation.checked, false);
+        sinon.assert.notCalled(rawTrack.applyConstraints);
+        sinon.assert.calledOnce(rawTrack.stop);
+        sinon.assert.calledWithMatch(context.navigator.mediaDevices.getUserMedia, {
+            audio: { echoCancellation: { ideal: true }, autoGainControl: { ideal: true } },
+        });
+        assert.equal(rawStream.getAudioTracks()[0], newTrack);
+        assert.equal(context.refreshMyStreamToPeers.callCount, 1);
     });
 
     it('refreshes peer audio tracks when Chromium re-captures the mic for echo cancellation', async () => {

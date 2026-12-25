@@ -158,6 +158,16 @@ const thisInfo = getInfo();
 const lS = new LocalStorage();
 const localStorageSettings = lS.getObjectLocalStorage('P2P_SETTINGS');
 const lsSettings = { ...lS.P2P_SETTINGS, ...(localStorageSettings || {}) };
+if (
+    localStorageSettings &&
+    (localStorageSettings.audio_settings_version || 0) < lS.P2P_SETTINGS.audio_settings_version
+) {
+    lsSettings.mic_echo_cancellation = lS.P2P_SETTINGS.mic_echo_cancellation;
+    lsSettings.mic_noise_suppression = lS.P2P_SETTINGS.mic_noise_suppression;
+    lsSettings.mic_noise_suppression_user_set = false;
+    lsSettings.audio_settings_version = lS.P2P_SETTINGS.audio_settings_version;
+    lS.setSettings(lsSettings);
+}
 console.log('LOCAL_STORAGE_SETTINGS', lsSettings);
 
 // Server-wide layout/media defaults for this device (config.conference), loaded with /buttons
@@ -4583,6 +4593,11 @@ function setMicrophoneEchoCancellation(enabled, isCurrent) {
                 console.warn('Browser echo cancellation cannot be changed on this device', { enabled, supported });
                 return false;
             }
+            // On iOS Safari, live applyConstraints({ echoCancellation }) can switch speaker routing
+            // without cleanly re-binding CoreAudio VoiceProcessingIO AEC to active remote playback.
+            if (typeof isIOSDevice !== 'undefined' && isIOSDevice) {
+                return recaptureMicrophoneEchoCancellation(stream, track, enabled);
+            }
             try {
                 await track.applyConstraints({ ...track.getConstraints?.(), echoCancellation: enabled });
             } catch (err) {
@@ -4607,7 +4622,10 @@ async function recaptureMicrophoneEchoCancellation(stream, track, enabled) {
     const deviceId = track.getSettings?.().deviceId;
     const getMic = (id) => {
         const { audio } = getAudioConstraints(id);
-        return navigator.mediaDevices.getUserMedia({ audio: { ...audio, echoCancellation: enabled } });
+        const mobile = typeof isMobileDevice !== 'undefined' && isMobileDevice;
+        return navigator.mediaDevices.getUserMedia({
+            audio: { ...audio, echoCancellation: mobile ? { ideal: enabled } : enabled },
+        });
     };
     track.stop();
     let newStream;
@@ -4645,7 +4663,7 @@ async function recaptureMicrophoneEchoCancellation(stream, track, enabled) {
     if (applied !== undefined && applied !== enabled) {
         console.warn('Browser echo cancellation did not change', { wanted: enabled, applied });
     }
-    return applied === enabled;
+    return applied === undefined ? true : applied === enabled;
 }
 
 /**
@@ -4660,13 +4678,13 @@ async function applyEchoCancellation(enabled) {
     syncEchoCancellationUI();
     if (hasLocalMicrophone()) {
         const ok = await setMicrophoneEchoCancellation(enabled, isCurrent);
-        if (!isCurrent()) return !!lsSettings.mic_echo_cancellation;
+        if (!isCurrent()) return lsSettings.mic_echo_cancellation !== false;
         if (!ok) {
             lsSettings.mic_echo_cancellation = !enabled;
             lS.setSettings(lsSettings);
             syncEchoCancellationUI();
             toastMessage('warning', 'Echo cancellation could not be updated on this device.');
-            return !!lsSettings.mic_echo_cancellation;
+            return lsSettings.mic_echo_cancellation !== false;
         }
     }
     userLog(
@@ -4683,7 +4701,7 @@ async function applyEchoCancellation(enabled) {
  * Reflect the current echo cancellation state on every UI toggle.
  */
 function syncEchoCancellationUI() {
-    const state = !!lsSettings.mic_echo_cancellation;
+    const state = lsSettings.mic_echo_cancellation !== false;
     if (switchEchoCancellation) switchEchoCancellation.checked = state;
     const menuToggle = getId('audioMenuEchoCancellation');
     if (menuToggle) menuToggle.checked = state;
@@ -5133,10 +5151,6 @@ async function handleOnTrack(peer_id, peers) {
         };
 
         if (kind === 'audio') {
-            if (event.receiver && typeof applyAudioReceiverLatency === 'function') {
-                applyAudioReceiverLatency(event.receiver);
-            }
-
             if (isRemoteScreenAudio(peer_id, peerInfo, inbound)) {
                 loadRemoteScreenAudio(inbound, peer_id, peer_name);
                 return;
@@ -5215,14 +5229,7 @@ async function handleAddTracks(peer_id) {
 
     if (audioTrack && audioStream) {
         console.log('[ADD AUDIO TRACK] to Peer Name [' + peer_name + ']');
-        const decoupledAudioStream =
-            typeof getDecoupledAudioStream === 'function'
-                ? getDecoupledAudioStream(audioTrack, audioStream, localVideoMediaStream)
-                : audioStream;
-        const audioSender = await pc.addTrack(audioTrack, decoupledAudioStream);
-        if (typeof applyAudioSenderParameters === 'function') {
-            await applyAudioSenderParameters(audioSender);
-        }
+        await pc.addTrack(audioTrack, audioStream);
     }
 
     if (screenAudioTrack) {
@@ -5349,13 +5356,7 @@ async function handleRtcOffer(peer_id) {
                     .then(() => {
                         sendToServer('relaySDP', {
                             peer_id: peer_id,
-                            session_description: {
-                                type: local_description.type,
-                                sdp:
-                                    typeof applyMusicOpusSdp === 'function'
-                                        ? applyMusicOpusSdp(local_description.sdp)
-                                        : local_description.sdp,
-                            },
+                            session_description: local_description,
                         });
                         console.log('Offer setLocalDescription done!');
                     })
@@ -5380,13 +5381,10 @@ function handleSessionDescription(config) {
     const { peer_id, session_description } = config;
 
     // https://developer.mozilla.org/en-US/docs/Web/API/RTCSessionDescription
-    // Opus encoder params for what I send are controlled by the remote description's Opus fmtp & ptime
+    // Opus DTX for what I send is set by the usedtx flag of the remote description
     const remote_description = new RTCSessionDescription({
         type: session_description.type,
-        sdp:
-            typeof applyMusicOpusSdp === 'function'
-                ? applyMusicOpusSdp(session_description.sdp)
-                : session_description.sdp,
+        sdp: setOpusDtx(session_description.sdp, conferenceProfile.opusDtx),
     });
 
     const pc = peerConnections[peer_id];
@@ -5415,13 +5413,7 @@ function handleSessionDescription(config) {
                             .then(() => {
                                 sendToServer('relaySDP', {
                                     peer_id: peer_id,
-                                    session_description: {
-                                        type: local_description.type,
-                                        sdp:
-                                            typeof applyMusicOpusSdp === 'function'
-                                                ? applyMusicOpusSdp(local_description.sdp)
-                                                : local_description.sdp,
-                                    },
+                                    session_description: local_description,
                                 });
                                 console.log('Answer setLocalDescription done!');
 
@@ -13237,9 +13229,15 @@ function setupMySettings() {
 
     // audio options
     switchNoiseSuppression.onchange = async (e) => {
+        const wanted = e.currentTarget.checked;
+        const previousUserSet = !!lsSettings.mic_noise_suppression_user_set;
         lsSettings.mic_noise_suppression_user_set = true;
         lS.setSettings(lsSettings);
-        await applyNoiseSuppression(e.currentTarget.checked);
+        const applied = await applyNoiseSuppression(wanted);
+        if (applied !== wanted) {
+            lsSettings.mic_noise_suppression_user_set = previousUserSet;
+            lS.setSettings(lsSettings);
+        }
         switchNoiseSuppression.blur();
     };
     if (switchEchoCancellation) {
@@ -13703,7 +13701,7 @@ function loadSettingsFromLocalStorage() {
     themeCustom.input.value = themeCustom.color;
 
     switchNoiseSuppression.checked = lsSettings.mic_noise_suppression;
-    if (switchEchoCancellation) switchEchoCancellation.checked = !!lsSettings.mic_echo_cancellation;
+    if (switchEchoCancellation) switchEchoCancellation.checked = lsSettings.mic_echo_cancellation !== false;
 
     setSpeakerVolume(lsSettings.speaker_volume !== undefined ? lsSettings.speaker_volume : 100);
 
@@ -13875,20 +13873,21 @@ function getVideoConstraints(videoQuality) {
  * @returns {object} audio constraints
  */
 function getAudioConstraints(deviceId = null) {
-    // Raw unprocessed 48 kHz low-latency audio for music & voice lessons (requires wired headphones).
-    // Uses { ideal } for sampleRate/latency so mobile Safari and Android never reject capture.
-    const nativeNoiseSuppression =
-        typeof buttons !== 'undefined' &&
-        !buttons?.settings?.customNoiseSuppression &&
-        typeof lsSettings !== 'undefined' &&
-        !!lsSettings?.mic_noise_suppression;
-    const nativeEchoCancellation = typeof lsSettings !== 'undefined' && !!lsSettings?.mic_echo_cancellation;
+    // Use built-in WebRTC noise suppression unless RNNoise is available and selected by the user
+    const useBuiltInNoiseSuppression =
+        typeof buttons !== 'undefined' && !buttons?.settings?.customNoiseSuppression
+            ? typeof lsSettings === 'undefined' || !!lsSettings?.mic_noise_suppression
+            : !isRNNoiseSuppressionSelected();
+    const useEchoCancellation = typeof lsSettings === 'undefined' || lsSettings?.mic_echo_cancellation !== false;
+
+    // Enhanced audio constraints for better quality and volume on all devices
+    // On mobile, use { ideal: true } so getUserMedia succeeds even if the
+    // device's built-in mic cannot honour a constraint (e.g. iOS Safari may
+    // silently suppress audio when echoCancellation is strictly required).
     const audioConstraints = {
-        echoCancellation: nativeEchoCancellation,
-        autoGainControl: false,
-        noiseSuppression: nativeNoiseSuppression,
-        sampleRate: { ideal: 48000 },
-        latency: { ideal: 0 },
+        echoCancellation: isMobileDevice ? { ideal: useEchoCancellation } : useEchoCancellation,
+        autoGainControl: isMobileDevice ? { ideal: true } : true,
+        noiseSuppression: useBuiltInNoiseSuppression,
     };
     /* 
     deviceId handling is platform-dependent:
@@ -15411,21 +15410,13 @@ async function refreshMyStreamToPeers(stream, localAudioTrackChange = false, isC
         // Audio track management
         if (isCurrent && !isCurrent()) return;
         if (audioTrack) {
-            let activeAudioSender = audioSender;
-            if (activeAudioSender) {
-                await activeAudioSender.replaceTrack(audioTrack);
+            if (audioSender) {
+                await audioSender.replaceTrack(audioTrack);
                 console.log('REPLACE AUDIO TRACK TO', { peer_id, peer_name, audioTrack });
             } else {
-                const decoupledAudioStream =
-                    typeof getDecoupledAudioStream === 'function'
-                        ? getDecoupledAudioStream(audioTrack, audioStream, localVideoMediaStream)
-                        : audioStream || new MediaStream([audioTrack]);
-                activeAudioSender = pc.addTrack(audioTrack, decoupledAudioStream);
+                pc.addTrack(audioTrack, audioStream || new MediaStream([audioTrack]));
                 await handleRtcOffer(peer_id);
                 console.log('ADD AUDIO TRACK TO', { peer_id, peer_name, audioTrack });
-            }
-            if (typeof applyAudioSenderParameters === 'function') {
-                await applyAudioSenderParameters(activeAudioSender);
             }
         }
     }
@@ -26436,9 +26427,15 @@ function setupQuickDeviceSwitchDropdowns() {
         row.addEventListener('click', async (e) => {
             e.stopPropagation();
             row.disabled = true;
+            const wanted = !lsSettings.mic_noise_suppression;
+            const previousUserSet = !!lsSettings.mic_noise_suppression_user_set;
             lsSettings.mic_noise_suppression_user_set = true;
             lS.setSettings(lsSettings);
-            await applyNoiseSuppression(!lsSettings.mic_noise_suppression);
+            const applied = await applyNoiseSuppression(wanted);
+            if (applied !== wanted) {
+                lsSettings.mic_noise_suppression_user_set = previousUserSet;
+                lS.setSettings(lsSettings);
+            }
             row.disabled = false;
         });
 
@@ -26463,7 +26460,7 @@ function setupQuickDeviceSwitchDropdowns() {
         toggle.id = 'audioMenuEchoCancellation';
         toggle.className = 'toggle';
         toggle.type = 'checkbox';
-        toggle.checked = !!lsSettings.mic_echo_cancellation;
+        toggle.checked = lsSettings.mic_echo_cancellation !== false;
         toggle.style.pointerEvents = 'none';
 
         row.appendChild(icon);
@@ -26473,7 +26470,7 @@ function setupQuickDeviceSwitchDropdowns() {
         row.addEventListener('click', async (e) => {
             e.stopPropagation();
             row.disabled = true;
-            await applyEchoCancellation(!lsSettings.mic_echo_cancellation);
+            await applyEchoCancellation(!(lsSettings.mic_echo_cancellation !== false));
             row.disabled = false;
         });
 
