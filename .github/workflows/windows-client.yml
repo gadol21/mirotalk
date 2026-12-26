@@ -4,20 +4,32 @@ on:
   push:
     branches:
       - dev
-    paths:
-      - 'clients/windows/**'
-      - '.github/workflows/windows-client.yml'
   pull_request:
     branches:
       - dev
-    paths:
-      - 'clients/windows/**'
-      - '.github/workflows/windows-client.yml'
   workflow_dispatch:
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      windows: ${{ steps.filter.outputs.windows }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          filters: |
+            windows:
+              - 'clients/windows/**'
+              - '.github/workflows/windows-client.yml'
+
   build-windows:
     name: Build & Test Windows Client (MSVC)
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.windows == 'true'
     runs-on: windows-latest
     env:
       OPENH264_NO_ASM: "1"

@@ -23,7 +23,8 @@ class LocalStorage {
             pin_chat_by_default: false,
             mic_noise_suppression: true, // Noise suppression using RNNoise
             mic_noise_suppression_user_set: false, // user explicitly toggled it, so the server default no longer applies
-            mic_echo_cancellation: false, // Browser echo cancellation (off by default for music lessons with headphones)
+            mic_echo_cancellation: true, // Browser echo cancellation (on by default)
+            audio_settings_version: 2, // bump when resetting stale localStorage audio defaults
             speaker_volume: 100, // master output volume 0-100
             video_fps: 1, // default 30fps
             screen_fps: 1, // default 30fps
